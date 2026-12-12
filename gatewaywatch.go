@@ -145,7 +145,7 @@ func (g *gatewayWatcher) set(pool string, h gatewayHealth) {
 // page is the only thing switchyard ever fetches over HTTP -- hammering a
 // neighbouring service for a number that changes twice a minute would be rude.
 func (co *coordinator) watchGateways(ctx context.Context) {
-	every := time.Duration(co.cfg.GatewayPollSeconds) * time.Second
+	every := co.cfg.gatewayPoll()
 
 	poll := func() {
 		for _, pool := range co.cfg.Pools {

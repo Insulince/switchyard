@@ -54,11 +54,15 @@ These are not style preferences. Each one was found by losing shares.
   probe take an extranonce slot and appear as a miner.
 - **A port is a virtual rig; miners on it are partitioned by extranonce.**
   Each session gets `extranonce1 + one prefix byte` and a 7-byte extranonce2;
-  `submit` puts the byte back. Nothing on a port is ever evicted -- not by a
-  new subscriber, not by a same-name reconnect. Both were tried: behind a
-  published Docker port every miner has the same source address, so any
-  reconnect heuristic closes a live miner. Dead sockets are reaped by TCP
-  keepalive and by the next rotation.
+  `submit` puts the byte back. The rule is one function (`slotFor`,
+  `slots.go`) for both protocols on both sides. The one exception is an SV2
+  device whose `min_extranonce_size` is 8: the server must grant at least
+  that, so it gets the whole extranonce and the port to itself -- it is never
+  handed fewer bytes than it asked for, which would break it outright.
+  Nothing on a port is ever evicted -- not by a new subscriber, not by a
+  same-name reconnect. Both were tried: behind a published Docker port every
+  miner has the same source address, so any reconnect heuristic closes a live
+  miner. Dead sockets are reaped by TCP keepalive and by the next rotation.
 - **A port's upstream identity is sticky; the roster decides renames.** The
   first miner to authorise sets the name; later names are recorded as members
   (`credState.members`). After a rotation the fleet races back and whoever is

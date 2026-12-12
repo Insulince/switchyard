@@ -266,3 +266,21 @@ func TestShareIsCreditedAtItsJobsDifficulty(t *testing.T) {
 		t.Errorf("unknown job: work = %d, want %d", u.acceptedWork, want)
 	}
 }
+
+// A reject is only actionable with the gateway's reason attached, so the log
+// line has to carry it in a readable form for every shape a gateway answers in.
+func TestRejectReason(t *testing.T) {
+	for _, c := range []struct {
+		name, result, err, want string
+	}{
+		{"DATUM error array", `null`, `[23,"Stale share",null]`, "Stale share (code 23)"},
+		{"unrecognised error shape", `false`, `{"code":21}`, `{"code":21}`},
+		{"plain false", `false`, `null`, "result false, no error given"},
+		{"nothing at all", ``, ``, "result missing, no error given"},
+	} {
+		m := &message{Result: json.RawMessage(c.result), Error: json.RawMessage(c.err)}
+		if got := rejectReason(m); got != c.want {
+			t.Errorf("%s: rejectReason = %q, want %q", c.name, got, c.want)
+		}
+	}
+}

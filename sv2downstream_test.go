@@ -24,8 +24,8 @@ func TestSv2RigSessionRotatesLikeAnyRig(t *testing.T) {
 	s := newSv2RigSession(co, 0, c1, nil, nil)
 	s.user = "worker1"
 	s.link = l
-	if _, ok := l.attachCanon(s); !ok {
-		t.Fatal("attachCanon refused a ready link")
+	if _, err := l.attachCanon(s, 8); err != nil {
+		t.Fatalf("attachCanon refused a ready link: %v", err)
 	}
 	co.setSession(0, s)
 
@@ -74,10 +74,11 @@ func TestUpstreamSynthesisesCanonWorkForSv2Rig(t *testing.T) {
 	u := primeSV1Upstream(t, 1024)
 	sink := &fakeCanonSink{}
 
-	w, ok := u.attachCanon(sink)
-	if !ok {
-		t.Fatal("attachCanon refused a ready SV1 upstream with a job")
+	b, err := u.attachCanon(sink, 8)
+	if err != nil {
+		t.Fatalf("attachCanon refused a ready SV1 upstream with a job: %v", err)
 	}
+	w := b.work
 	if got := hexString(w.Commitment[:]); got != realCommitmentHex {
 		t.Errorf("commitment = %s, want %s", got, realCommitmentHex)
 	}
@@ -91,9 +92,13 @@ func TestUpstreamSynthesisesCanonWorkForSv2Rig(t *testing.T) {
 	if d := targetToDifficulty(w.Target); !approx(d, 1024, 1e-3) {
 		t.Errorf("synthesised target gives difficulty %v, want 1024", d)
 	}
-	// A second miner is refused: one per port.
-	if _, ok := u.attachCanon(&fakeCanonSink{}); ok {
-		t.Error("a second SV2 miner was allowed onto an SV1 port")
+	// It asked to roll all 8 bytes, so it holds the whole extranonce and a
+	// second miner is refused, whatever it asks for.
+	if !b.whole || b.size != 8 {
+		t.Errorf("a miner asking for 8 bytes got whole=%v size=%d, want the whole 8", b.whole, b.size)
+	}
+	if _, err := u.attachCanon(&fakeCanonSink{}, 0); err == nil {
+		t.Error("a second SV2 miner was allowed onto a port held whole")
 	}
 }
 
@@ -102,10 +107,11 @@ func TestUpstreamSynthesisesCanonWorkForSv2Rig(t *testing.T) {
 func TestUpstreamSubmitCanonWritesSv1Submit(t *testing.T) {
 	u := primeSV1Upstream(t, 1024)
 	sink := &fakeCanonSink{}
-	w, ok := u.attachCanon(sink)
-	if !ok {
-		t.Fatal("attachCanon refused")
+	b, err := u.attachCanon(sink, 8)
+	if err != nil {
+		t.Fatalf("attachCanon refused: %v", err)
 	}
+	w := b.work
 
 	gw, ours := net.Pipe()
 	defer gw.Close()
@@ -121,7 +127,7 @@ func TestUpstreamSubmitCanonWritesSv1Submit(t *testing.T) {
 	}()
 
 	en2 := []byte{0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4}
-	if _, err := u.submitCanon(w.JobID, 0x01020304, 0, en2); err != nil {
+	if _, err := u.submitCanon(sink, w.JobID, 0x01020304, 0, en2); err != nil {
 		t.Fatalf("submitCanon: %v", err)
 	}
 

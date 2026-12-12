@@ -85,29 +85,24 @@ type upstream struct {
 	configureResult json.RawMessage
 	lastDiff        []byte
 	lastNotify      []byte
-	// sessions is every miner currently bound here, each with the one-byte
-	// extranonce2 prefix that is its private slice of this upstream's nonce
-	// space -- or noPrefix, when the gateway left no byte to spare.
+	// sessions is every SV1 miner currently bound here, each with the
+	// one-byte extranonce2 prefix that is its private slice of this
+	// upstream's nonce space -- or noPrefix, when the gateway left no byte to
+	// spare.
 	//
 	// A port is a VIRTUAL rig. Whatever hardware is behind it -- one ASIC,
 	// or fifty rented machines -- is one entity to switchyard: one gateway
 	// session, one difficulty, one line in every table. The gateway hands
 	// this session an extranonce1 and an 8-byte extranonce2; switchyard
 	// keeps the first byte of extranonce2 for itself and gives each miner
-	// extranonce1+prefix with a 7-byte extranonce2. Nonce spaces are
-	// disjoint by construction, so two miners on one port can never
-	// duplicate work, and a submit is rebuilt to the gateway's shape by
-	// putting the prefix back. This is what every stratum proxy does; it is
-	// what the gateway itself does to the miners behind it.
+	// extranonce1+prefix with a 7-byte extranonce2 (slots.go). This is what
+	// every stratum proxy does; it is what the gateway itself does to the
+	// miners behind it.
 	sessions map[*rigSession]int
 	nextID   uint64
 	pending  map[uint64]pendingSubmit
 
-	// Counters for the status view. These are per (rig, pool) because that is
-	// the pairing an operator reasons about: "how is this rig doing on this
-	// pool". They are cumulative since process start and deliberately not
-	// persisted -- a restart reshuffles the placement anyway, so carrying old
-	// totals across one would describe an arrangement that no longer exists.
+	// diff is the difficulty the gateway has set on this session.
 	diff uint64
 	// jobDiff is the difficulty in force when each recent job was sent.
 	//
@@ -117,64 +112,21 @@ type upstream struct {
 	// (stratum_job_diffs). Crediting at the latest value instead turned a
 	// solo gateway's vardiff ramp -- it starts a rig at 1 and reached 268M
 	// within a minute -- into 4.3 million TH/s from a single rig.
-	jobDiff   map[string]uint64
-	jobOrder  []string
-	submitted uint64
-	accepted  uint64
-	rejected  uint64
-	lastShare time.Time
+	jobDiff  map[string]uint64
+	jobOrder []string
 
-	// acceptedWork is the summed difficulty of accepted shares, which is the
-	// only honest basis for a hashrate here. Counting shares alone would not
-	// do: difficulty differs per gateway (1024, 2048, 4096) and changes over
-	// a session, so one share on lazarus is worth four on iohzrd. Difficulty
-	// is what actually measures hashes done.
-	acceptedWork uint64
-
-	// dwellBase is acceptedWork as it stood when the current dwell began, and
-	// chunkSq accumulates the squared size of every dwell that has since
-	// closed. Together they are the variance term for the fairness band.
-	//
-	// The unit here is the whole point, and getting it wrong is what made the
-	// band absurdly tight. A SHARE is not the thing that gets assigned to a
-	// pool: every share a rig produces during one dwell goes to the SAME
-	// pool, by construction. The independently assigned unit is the dwell
-	// chunk -- one rig's output over one dwell -- so the variance term is
-	// sum over chunks of c^2, not sum over shares of d^2. With a few thousand
-	// shares spread across a couple of hundred chunks that is a band several
-	// times wider, and the narrow one was reporting ordinary scheduling as a
-	// three-sigma scandal.
-	//
-	// Squared work rather than a chunk count, for the same reason difficulty
-	// rather than share count is used above: chunks are not equal in size. A
-	// dwell that ran nine minutes carries far more work than one cut short by
-	// a fast block, and it moves the total correspondingly further.
-	dwellBase uint64
-	chunkSq   float64
-
-	// buckets is a ring of fixed-width time slices holding recently accepted
-	// work, used for the "right now" rate. A cumulative average cannot answer
-	// "what is this link carrying at this moment", and that is the number a
-	// flow diagram is claiming to show.
-	buckets     [rateBuckets]uint64
-	bucketAt    int
-	bucketStart time.Time
-
-	// boundAt is when the current rig session attached, and it is what makes
-	// the "right now" rate honest across a rotation. Without it the window
-	// keeps reporting work from a previous visit, so a pool that has just gone
-	// dark reads as still receiving hashrate for several more minutes -- the
-	// exact claim a flow diagram must not make.
-	boundAt time.Time
+	// Share accounting: the status counters, the fairness band's dwell chunks
+	// and the "right now" rate ring. Shared with *sv2Link; see linkstats.go.
+	linkStats
 
 	// --- canonical (SV2) downstream support: the SV2-rig -> SV1-pool cell ---
 	//
-	// When an SV2 rig binds here, canonSink is its session and the SV1 work this
-	// link receives is synthesised into an sv2Work and pushed to it. It is
-	// mutually exclusive with the SV1 sessions map: one miner per port. The job
-	// maps bridge the gateway's opaque SV1 job strings to the uint32 ids an SV2
-	// channel uses, so a share names the exact job it was mined on.
-	canonSink     canonDownstream
+	// canons is every SV2 miner bound here, with its slot in the same
+	// extranonce space as sessions: the SV1 work this link receives is
+	// synthesised into an sv2Work and pushed to each. The job maps bridge the
+	// gateway's opaque SV1 job strings to the uint32 ids an SV2 channel uses,
+	// so a share names the exact job it was mined on.
+	canons        map[canonDownstream]int
 	lastNotifyRaw json.RawMessage // params of the most recent notify, for synthesis
 	canonJobFwd   map[string]uint32
 	canonJobRev   map[uint32]string
@@ -183,8 +135,9 @@ type upstream struct {
 }
 
 // canonChannelID is the channel id switchyard presents to an SV2 rig bound to an
-// SV1 pool. The value is arbitrary -- one port is one channel -- but it must be
-// stable for the session, so a constant is exactly right.
+// SV1 pool. The value is arbitrary -- each SV2 miner has its own connection, and
+// channel ids are per connection -- but it must be stable for the session, so a
+// constant is exactly right.
 const canonChannelID uint32 = 1
 
 func newUpstream(co *coordinator, rigIdx, poolIdx int, rig rigConfig, pool poolConfig) *upstream {
@@ -197,21 +150,11 @@ func newUpstream(co *coordinator, rigIdx, poolIdx int, rig rigConfig, pool poolC
 		pending:     map[uint64]pendingSubmit{},
 		jobDiff:     map[string]uint64{},
 		sessions:    map[*rigSession]int{},
+		canons:      map[canonDownstream]int{},
 		canonJobFwd: map[string]uint32{},
 		canonJobRev: map[uint32]string{},
 	}
 }
-
-// noPrefix marks a session bound without an extranonce slice, which only
-// happens when a gateway's extranonce2 is a single byte and there is nothing
-// to split. That upstream then behaves as it always did: one miner, and a
-// new subscriber displaces it.
-const noPrefix = -1
-
-// prefixBytes is how much of the gateway's extranonce2 switchyard keeps.
-// One byte is 256 miners per port, and leaves 7 bytes of rolling space --
-// more than any firmware uses.
-const prefixBytes = 1
 
 // sessionsLocked snapshots the bound sessions. Caller holds u.mu; the copy is
 // so the caller can drop the lock before touching a session, since a
@@ -222,6 +165,28 @@ func (u *upstream) sessionsLocked() []*rigSession {
 		out = append(out, s)
 	}
 	return out
+}
+
+// canonsLocked snapshots the bound SV2 miners, for the same reason.
+func (u *upstream) canonsLocked() []canonDownstream {
+	out := make([]canonDownstream, 0, len(u.canons))
+	for d := range u.canons {
+		out = append(out, d)
+	}
+	return out
+}
+
+// heldLocked lists the slot of every miner bound here, of either protocol:
+// they share one extranonce space. Caller holds u.mu.
+func (u *upstream) heldLocked() []int {
+	held := make([]int, 0, len(u.sessions)+len(u.canons))
+	for _, p := range u.sessions {
+		held = append(held, p)
+	}
+	for _, p := range u.canons {
+		held = append(held, p)
+	}
+	return held
 }
 
 // dropForReauth closes this upstream's socket so its run loop reconnects and
@@ -316,11 +281,15 @@ func (u *upstream) session(ctx context.Context) error {
 			u.w.close()
 		}
 		bound := u.sessionsLocked()
+		canons := u.canonsLocked()
 		u.mu.Unlock()
 		// A rig bound to a gateway we just lost is holding a dead route.
 		// Drop it so it reconnects and gets rebound to a live gateway.
 		for _, s := range bound {
 			s.close()
+		}
+		for _, d := range canons {
+			d.stop()
 		}
 	}()
 
@@ -494,13 +463,13 @@ func (u *upstream) handleNotification(m *message, line []byte) {
 		u.lastNotify = append([]byte(nil), line...)
 		u.lastNotifyRaw = append(json.RawMessage(nil), m.Params...)
 		bound := u.sessionsLocked()
-		canon, canonWork, haveCanon := u.canonPushLocked()
+		canons, canonWork := u.canonPushLocked()
 		u.mu.Unlock()
 		for _, s := range bound {
 			s.push(line)
 		}
-		if haveCanon {
-			canon.pushWork(canonWork)
+		for _, d := range canons {
+			d.pushWork(canonWork)
 		}
 
 	case "mining.set_difficulty":
@@ -533,7 +502,7 @@ func (u *upstream) handleNotification(m *message, line []byte) {
 		bound := u.sessionsLocked()
 		// A difficulty change is a new target for an SV2 downstream; re-push the
 		// current work carrying it.
-		canon, canonWork, haveCanon := u.canonPushLocked()
+		canons, canonWork := u.canonPushLocked()
 		u.mu.Unlock()
 		// Difficulty is the one push worth logging: it is rare, and a rig
 		// working at a difficulty the gateway is not expecting is invisible
@@ -544,8 +513,8 @@ func (u *upstream) handleNotification(m *message, line []byte) {
 		for _, s := range bound {
 			s.push(line)
 		}
-		if haveCanon {
-			canon.pushWork(canonWork)
+		for _, d := range canons {
+			d.pushWork(canonWork)
 		}
 
 	case "mining.set_extranonce":
@@ -563,10 +532,14 @@ func (u *upstream) handleNotification(m *message, line []byte) {
 				}
 			}
 			bound := u.sessionsLocked()
+			canons := u.canonsLocked()
 			u.mu.Unlock()
 			u.logf("extranonce reassigned to %s; rebinding rig", en1)
 			for _, s := range bound {
 				s.close()
+			}
+			for _, d := range canons {
+				d.stop()
 			}
 		}
 
@@ -591,9 +564,7 @@ func (u *upstream) routeResponse(m *message) {
 		// every non-true answer means it is not.
 		if string(m.Result) == "true" {
 			accepted = true
-			u.accepted++
-			u.acceptedWork += p.diff
-			u.addRecentLocked(time.Now(), p.diff)
+			u.noteAcceptedLocked(time.Now(), p.diff)
 		} else {
 			u.rejected++
 		}
@@ -608,6 +579,16 @@ func (u *upstream) routeResponse(m *message) {
 	}
 	if !ok {
 		return
+	}
+	// The gateway's reason, which the counter above throws away. A reject rate
+	// is only actionable once you know which kind it is -- stale (the rig was
+	// slow onto a new block), low difficulty (it hashed against an old target),
+	// a bad job id or a bad version -- and the pool's own answer is the only
+	// place that says. Rejects are a small fraction of shares, so one line each
+	// costs nothing, and a rig rejected wholesale floods the log exactly when
+	// someone needs to see it.
+	if !accepted {
+		u.logf("share rejected at difficulty %d: %s", p.diff, rejectReason(m))
 	}
 	// A canonical (SV2) downstream is answered on its channel, not with a
 	// stratum line. Accounting above is identical either way.
@@ -631,6 +612,26 @@ func (u *upstream) routeResponse(m *message) {
 		errField = json.RawMessage("null")
 	}
 	p.sess.send([]byte(fmt.Sprintf(`{"id":%s,"result":%s,"error":%s}`, rawID(p.downID), res, errField)))
+}
+
+// rejectReason renders a gateway's answer to a rejected mining.submit. DATUM
+// answers with an error array ([code, "message", traceback]); anything else is
+// shown raw rather than guessed at.
+func rejectReason(m *message) string {
+	if len(m.Error) > 0 && string(m.Error) != "null" {
+		var arr []json.RawMessage
+		if json.Unmarshal(m.Error, &arr) == nil && len(arr) >= 2 {
+			var msg string
+			if json.Unmarshal(arr[1], &msg) == nil && msg != "" {
+				return fmt.Sprintf("%s (code %s)", msg, string(arr[0]))
+			}
+		}
+		return string(m.Error)
+	}
+	if len(m.Result) == 0 {
+		return "result missing, no error given"
+	}
+	return "result " + string(m.Result) + ", no error given"
 }
 
 // noteJobLocked records the difficulty a job was sent at, keeping the most
@@ -693,43 +694,17 @@ func (u *upstream) attach(sess *rigSession) (en1 string, en2 int, configure json
 		u.mu.Unlock()
 		return "", 0, nil, false
 	}
-	prefix := noPrefix
-	if u.extranonce2Size > prefixBytes {
-		// Lowest free byte. Freed slots are reused, so a miner that
-		// reconnects all day does not walk the space.
-		taken := make([]bool, 256)
-		for _, p := range u.sessions {
-			if p >= 0 {
-				taken[p] = true
-			}
-		}
-		for p := 0; p < 256; p++ {
-			if !taken[p] {
-				prefix = p
-				break
-			}
-		}
-		if prefix == noPrefix {
-			u.mu.Unlock()
-			u.logf("all 256 extranonce slots taken; refusing another miner")
-			return "", 0, nil, false
-		}
-	} else if len(u.sessions) > 0 {
-		// Nothing to split, so the port holds one miner -- and it is the
-		// one already hashing. Refusing the newcomer is the same rule as
-		// everywhere else: nothing on a port is ever evicted.
+	// An SV1 miner states no minimum: it rolls whatever it is told.
+	prefix, err := slotFor(u.extranonce2Size, 0, u.heldLocked())
+	if err != nil {
 		u.mu.Unlock()
-		u.logf("gateway leaves no extranonce byte to split; refusing a second miner")
+		u.logf("refusing another miner: %v", err)
 		return "", 0, nil, false
 	}
-	if len(u.sessions) == 0 {
-		u.boundAt = time.Now()
-		// Start this visit's rate measurement from empty. Work from the
-		// last time this rig sat here is not evidence about what is flowing
-		// now. Only on the FIRST miner: a second one joining a live port is
-		// adding to a measurement, not starting one.
-		u.buckets = [rateBuckets]uint64{}
-		u.bucketAt, u.bucketStart = 0, time.Time{}
+	if len(u.sessions)+len(u.canons) == 0 {
+		// Only on the FIRST miner: a second one joining a live port is adding
+		// to a measurement, not starting one.
+		u.startVisitLocked(time.Now())
 	}
 	u.sessions[sess] = prefix
 	en1, en2, configure = u.extranonce1, u.extranonce2Size, u.configureResult
@@ -754,7 +729,7 @@ func (u *upstream) attach(sess *rigSession) (en1 string, en2 int, configure json
 func (u *upstream) minerCount() int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return len(u.sessions)
+	return len(u.sessions) + len(u.canons)
 }
 
 // primeSession sends the current difficulty and job to a freshly bound rig.
@@ -780,7 +755,7 @@ func (u *upstream) primeSession(sess *rigSession) {
 func (u *upstream) detach(sess *rigSession) {
 	u.mu.Lock()
 	delete(u.sessions, sess)
-	if len(u.sessions) == 0 {
+	if len(u.sessions)+len(u.canons) == 0 {
 		u.boundAt = time.Time{}
 	}
 	// Shares still in flight for a session that just went away have nowhere
@@ -810,17 +785,20 @@ func (u *upstream) isReady() bool {
 
 // --- canonical (SV2) downstream: the SV2-rig -> SV1-pool translate cell ---
 
-// canonPushLocked returns the work to push to a bound SV2 downstream, if one is
-// bound and there is translatable work. Caller holds u.mu; the push happens after
-// the lock is dropped.
-func (u *upstream) canonPushLocked() (sink canonDownstream, w sv2Work, ok bool) {
-	if u.canonSink == nil {
-		return nil, sv2Work{}, false
+// canonPushLocked returns the bound SV2 downstreams and the work to push them,
+// or nothing when none is bound or there is no translatable work. One snapshot
+// serves them all: pushWork never sends the extranonce prefix, which is the only
+// field that differs between miners and went out once, on channel open. Caller
+// holds u.mu; the push happens after the lock is dropped.
+func (u *upstream) canonPushLocked() ([]canonDownstream, sv2Work) {
+	if len(u.canons) == 0 {
+		return nil, sv2Work{}
 	}
-	if w, ok = u.synthCanonWorkLocked(); !ok {
-		return nil, sv2Work{}, false
+	w, ok := u.synthCanonWorkLocked()
+	if !ok {
+		return nil, sv2Work{}
 	}
-	return u.canonSink, w, true
+	return u.canonsLocked(), w
 }
 
 // synthCanonWorkLocked builds an sv2Work from this SV1 session's current state:
@@ -881,33 +859,37 @@ func (u *upstream) canonJobIDLocked(sv1Job string) uint32 {
 }
 
 // attachCanon binds an SV2 rig session to this SV1 pool and returns the current
-// work for its channel-open. One miner per port: refused if any miner is already
-// bound. Mirror of sv2Link.attachCanon so the coordinator cannot tell them apart.
-func (u *upstream) attachCanon(d canonDownstream) (sv2Work, bool) {
+// work for its channel-open, carrying the miner's own extranonce slice. need is
+// the device's min_extranonce_size. Mirror of sv2Link.attachCanon so the
+// coordinator cannot tell them apart.
+func (u *upstream) attachCanon(d canonDownstream, need int) (canonBind, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if !u.ready {
-		return sv2Work{}, false
-	}
-	if len(u.sessions) > 0 || u.canonSink != nil {
-		u.logf("port already has a miner; refusing an SV2 bind (one miner per port)")
-		return sv2Work{}, false
+		return canonBind{}, errLinkNotReady
 	}
 	w, ok := u.synthCanonWorkLocked()
 	if !ok {
-		return sv2Work{}, false
+		return canonBind{}, errLinkNotReady
 	}
-	u.canonSink = d
-	u.boundAt = time.Now()
-	u.buckets = [rateBuckets]uint64{}
-	u.bucketAt, u.bucketStart = 0, time.Time{}
-	return w, true
+	slot, err := slotFor(u.extranonce2Size, need, u.heldLocked())
+	if err != nil {
+		u.logf("refusing an SV2 miner: %v", err)
+		return canonBind{}, err
+	}
+	if len(u.sessions)+len(u.canons) == 0 {
+		u.startVisitLocked(time.Now())
+	}
+	u.canons[d] = slot
+	b := canonBind{work: w, whole: slot == noPrefix}
+	b.work.ExtranoncePrefix, b.size = slotPrefix(w.ExtranoncePrefix, u.extranonce2Size, slot)
+	return b, nil
 }
 
 func (u *upstream) detachCanon(d canonDownstream) {
 	u.mu.Lock()
-	if u.canonSink == d {
-		u.canonSink = nil
+	delete(u.canons, d)
+	if len(u.sessions)+len(u.canons) == 0 {
 		u.boundAt = time.Time{}
 	}
 	u.mu.Unlock()
@@ -916,8 +898,18 @@ func (u *upstream) detachCanon(d canonDownstream) {
 // submitCanon translates an SV2 rig's share into an SV1 mining.submit under this
 // session's own authorised identity and returns a channel for the gateway's
 // verdict. The reply is routed back through routeResponse like any other submit.
-func (u *upstream) submitCanon(jobID uint32, nonce, ntime uint64, extranonce []byte) (<-chan sv2SubmitResult, error) {
+func (u *upstream) submitCanon(d canonDownstream, jobID uint32, nonce, ntime uint64, extranonce []byte) (<-chan sv2SubmitResult, error) {
 	u.mu.Lock()
+	slot, bound := u.canons[d]
+	if !bound {
+		u.mu.Unlock()
+		return nil, fmt.Errorf("miner is not bound to %s", u.pool.displayName())
+	}
+	en2, err := slotExtranonce(extranonce, u.extranonce2Size, slot)
+	if err != nil {
+		u.mu.Unlock()
+		return nil, err
+	}
 	sv1Job, ok := u.canonJobRev[jobID]
 	if !ok {
 		u.mu.Unlock()
@@ -940,7 +932,7 @@ func (u *upstream) submitCanon(jobID uint32, nonce, ntime uint64, extranonce []b
 	user := u.user
 	u.mu.Unlock()
 
-	params, err := shareToSV1SubmitParams(user, sv1Job, canonShare{Nonce: nonce, Ntime: ntime, Extranonce: extranonce})
+	params, err := shareToSV1SubmitParams(user, sv1Job, canonShare{Nonce: nonce, Ntime: ntime, Extranonce: en2})
 	if err != nil {
 		u.failPending(id, err.Error())
 		return resCh, nil
@@ -1000,125 +992,27 @@ var _ poolLink = (*upstream)(nil)
 func (u *upstream) statsAt(now time.Time) upstreamStats {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	st := upstreamStats{
-		ready:     u.ready,
-		diff:      u.diff,
-		submitted: u.submitted,
-		accepted:  u.accepted,
-		rejected:  u.rejected,
-		work:      u.acceptedWork,
-		// The dwell in progress counts too, at whatever size it has reached.
-		// Adding it here rather than mutating state keeps a read a read: the
-		// band grows smoothly through a dwell instead of stepping at each
-		// rotation.
-		chunkSq:   u.chunkSq + sq(u.acceptedWork-u.dwellBase),
-		lastShare: u.lastShare,
-	}
-	st.nowThs = u.recentThsLocked(now)
+	st := upstreamStats{ready: u.ready, diff: u.diff}
+	// Bound: an SV1 miner on this link, or an SV2 rig through the canonical sink.
+	u.fillLocked(&st, now, len(u.sessions)+len(u.canons) > 0)
 	return st
 }
 
-// sealDwell closes the current dwell chunk and starts a new one. It is called
-// on every rotation, for every upstream -- including the ones that were idle,
-// whose chunk is zero and contributes nothing.
+// sealDwell closes the current dwell chunk and starts a new one; see
+// linkStats.sealLocked.
 func (u *upstream) sealDwell() {
 	u.mu.Lock()
-	u.chunkSq += sq(u.acceptedWork - u.dwellBase)
-	u.dwellBase = u.acceptedWork
+	u.sealLocked()
 	u.mu.Unlock()
 }
-
-func sq(n uint64) float64 { return float64(n) * float64(n) }
 
 // resetStats zeroes everything the dashboard measures, leaving the live
 // session -- extranonce, difficulty, the socket itself -- untouched.
 // Rebalancing hardware should not cost a reconnect.
 func (u *upstream) resetStats() {
 	u.mu.Lock()
-	u.submitted, u.accepted, u.rejected = 0, 0, 0
-	u.acceptedWork, u.chunkSq, u.dwellBase = 0, 0, 0
-	u.lastShare = time.Time{}
-	u.buckets = [rateBuckets]uint64{}
-	u.bucketAt, u.bucketStart = 0, time.Time{}
+	u.resetLocked()
 	u.mu.Unlock()
-}
-
-// rateWindow is how far back the "right now" rate looks.
-//
-// It is a genuine tension, not an arbitrary constant. At difficulty 4096 a
-// 0.5 TH/s rig lands an accepted share about every 35 seconds, so a short
-// window reports mostly Poisson noise -- a 60-second window would routinely
-// read 0.00 or double the true rate on a perfectly healthy link. Five minutes
-// buys roughly 8 shares, which is still noisy (about +/-35%) but no longer
-// meaningless, while staying short enough to fall to zero within one rotation
-// of a link going idle.
-const (
-	rateBuckets    = 30
-	rateBucketSecs = 10
-	rateWindow     = rateBuckets * rateBucketSecs * time.Second
-)
-
-// addRecentLocked advances the ring to now and credits work to the current
-// slice. Advancing on write AND on read is what makes an idle link decay to
-// zero on its own instead of freezing at its last value.
-func (u *upstream) addRecentLocked(now time.Time, d uint64) {
-	u.advanceLocked(now)
-	u.buckets[u.bucketAt] += d
-}
-
-func (u *upstream) advanceLocked(now time.Time) {
-	if u.bucketStart.IsZero() {
-		u.bucketStart = now
-		return
-	}
-	steps := int(now.Sub(u.bucketStart) / (rateBucketSecs * time.Second))
-	if steps <= 0 {
-		return
-	}
-	if steps >= rateBuckets {
-		u.buckets = [rateBuckets]uint64{}
-		u.bucketAt = 0
-	} else {
-		for i := 0; i < steps; i++ {
-			u.bucketAt = (u.bucketAt + 1) % rateBuckets
-			u.buckets[u.bucketAt] = 0
-		}
-	}
-	u.bucketStart = u.bucketStart.Add(time.Duration(steps) * rateBucketSecs * time.Second)
-}
-
-// recentThsLocked is what this link is carrying at this moment.
-//
-// An upstream with no session attached is carrying exactly nothing -- only the
-// bound rig can submit through it -- so that case is reported as zero rather
-// than estimated. This is not a fudge covering for a slow window: it is the
-// one value here that is known exactly rather than sampled.
-//
-// While bound, the denominator is the time since binding, clamped. The upper
-// clamp is the window itself; the lower clamp matters more, because for the
-// first half-minute of a visit almost no shares have landed and dividing by a
-// few seconds would turn one early share into an absurd number. Erring low on
-// a fresh binding is the safe direction -- it converges upward within a
-// minute, whereas erring high looks like a fault that is not there.
-const minRateSpan = 60 * time.Second
-
-func (u *upstream) recentThsLocked(now time.Time) float64 {
-	if (len(u.sessions) == 0 && u.canonSink == nil) || u.boundAt.IsZero() {
-		return 0
-	}
-	u.advanceLocked(now)
-	var sum uint64
-	for _, b := range u.buckets {
-		sum += b
-	}
-	span := now.Sub(u.boundAt)
-	if span > rateWindow {
-		span = rateWindow
-	}
-	if span < minRateSpan {
-		span = minRateSpan
-	}
-	return thsFromWork(sum, span)
 }
 
 type upstreamStats struct {

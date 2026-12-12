@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"testing"
 	"time"
 )
@@ -159,12 +160,25 @@ func TestRotationCostCountsOnlyRotationGaps(t *testing.T) {
 		Pools: []poolConfig{{Name: "A", Host: "h", Port: 1, StatusPort: 2}},
 	})
 	s1, s2 := &rigSession{}, &rigSession{}
+	timed := func() int {
+		co.mu.Lock()
+		defer co.mu.Unlock()
+		return co.cost.rigs[0].n
+	}
+
+	// The status figures are weighted by hashrate, so the rig needs some work
+	// or its gaps rightly count for nothing there.
+	u := co.ups[0][0].(*upstream)
+	u.mu.Lock()
+	u.noteAcceptedLocked(time.Now(), 1024)
+	u.mu.Unlock()
 
 	// First ever connect: nothing was rotated, so nothing was lost.
 	co.setSession(0, s1)
-	if got := co.status().Reconnects; got != 0 {
+	if got := timed(); got != 0 {
 		t.Fatalf("a first connection is not a reconnect, counted %d", got)
 	}
+	time.Sleep(5 * time.Millisecond) // some time hashing, to give the rig a rate
 
 	// A rotation drops it; the miner comes back. Marking the session is what
 	// rotate() does, and clearSession is what turns that into an attributed
@@ -191,7 +205,7 @@ func TestRotationCostCountsOnlyRotationGaps(t *testing.T) {
 	co.clearSession(0, s2)
 	time.Sleep(5 * time.Millisecond)
 	co.setSession(0, &rigSession{})
-	if got := co.status().Reconnects; got != 1 {
+	if got := timed(); got != 1 {
 		t.Fatalf("an unprompted reconnect must not be counted, got %d", got)
 	}
 }
@@ -528,11 +542,24 @@ func TestResetStatsClearsRotationCostWithTheClock(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	co.setSession(0, &rigSession{})
 
-	if co.status().Reconnects == 0 {
+	co.mu.Lock()
+	recorded := co.cost.rigs[0].n
+	co.mu.Unlock()
+	if recorded == 0 {
 		t.Fatal("setup failed: no rotation gap was recorded")
 	}
 
 	co.resetStats()
+
+	co.mu.Lock()
+	rc := co.cost.rigs[0]
+	co.mu.Unlock()
+	if rc.n != 0 || rc.lost != 0 || rc.up != 0 {
+		t.Fatalf("reset left rotation cost behind: %+v", rc)
+	}
+	if rc.upSince.IsZero() {
+		t.Error("a miner connected across the reset has no hashing clock, so its gaps would carry no weight")
+	}
 
 	d := co.status()
 	if d.Reconnects != 0 || d.ReconnectMeanSeconds != 0 ||
@@ -541,6 +568,84 @@ func TestResetStatsClearsRotationCostWithTheClock(t *testing.T) {
 			N          int
 			Mean, W, P float64
 		}{d.Reconnects, d.ReconnectMeanSeconds, d.ReconnectWorstSeconds, d.RotationCostPct})
+	}
+}
+
+// Rotation cost is weighted by hashrate. The fleet this was written for: six
+// rigs reconnecting in about a second, one of them most of the hashrate, and a
+// toy miner that takes 23 seconds and has never found a share. Counted in
+// seconds the toy miner was 78% of the loss; weighted, it is none of it.
+func TestRotationCostIsWeightedByHashrate(t *testing.T) {
+	const day = 24 * time.Hour
+	rig := func(n int, gap time.Duration, worst time.Duration) rigCost {
+		return rigCost{n: n, lost: time.Duration(n) * gap, worst: worst, up: day}
+	}
+	rigs := []rigCost{
+		rig(540, time.Second, 3*time.Second),     // big rig
+		rig(540, time.Second, 2*time.Second),     // small rig
+		rig(540, 23*time.Second, 36*time.Second), // toy miner
+	}
+	work := []uint64{12_000_000, 500_000, 0}
+
+	f := weigh(rigs, work)
+	if f.n != 1080 {
+		t.Errorf("counted %d gaps, want the 1080 of the rigs with work", f.n)
+	}
+	if math.Abs(f.meanSecs-1) > 1e-9 {
+		t.Errorf("mean %.3fs, want 1s: the toy miner's gaps cost nothing", f.meanSecs)
+	}
+	if f.worstSecs != 3 {
+		t.Errorf("worst %.1fs, want 3s from a rig with work", f.worstSecs)
+	}
+	// 540 s lost per day per rig: 540/(86400+540) of the output.
+	if want := 540.0 / (86400 + 540) * 100; math.Abs(f.pct-want) > 1e-9 {
+		t.Errorf("cost %.4f%%, want %.4f%%", f.pct, want)
+	}
+
+	// The weight is the rate, not the rig: when the big rig alone is slow to
+	// return, the mean sits near ITS gap, not halfway to the small rig's.
+	rigs[0] = rig(100, 5*time.Second, 5*time.Second)
+	rigs[1] = rig(100, time.Second, time.Second)
+	f = weigh(rigs, work)
+	if f.meanSecs < 4.5 {
+		t.Errorf("mean %.2fs: the rig with 24x the hashrate did not dominate it", f.meanSecs)
+	}
+}
+
+// A rig's hashing clock runs only while a miner is on the port, so a rig that
+// was off for a while is still weighed at the rate it hashes at.
+func TestRotationCostClockRunsOnlyWhileConnected(t *testing.T) {
+	co := newCoordinator(scheduleConfig(1, 2))
+	s := &rigSession{}
+	co.setSession(0, s)
+	time.Sleep(20 * time.Millisecond)
+	co.clearSession(0, s)
+	time.Sleep(60 * time.Millisecond)
+
+	co.mu.Lock()
+	rc := co.cost.snapshot(time.Now())[0]
+	co.mu.Unlock()
+	if rc.up < 20*time.Millisecond || rc.up >= 60*time.Millisecond {
+		t.Errorf("clock read %v; want the ~20ms connected, not the time since", rc.up)
+	}
+}
+
+// Nothing to divide: before any share, or when the only rigs with gaps have
+// no work, the figures are zero -- never NaN, which would reach the page as
+// "NaN%".
+func TestRotationCostWithNoWorkIsZero(t *testing.T) {
+	toy := rigCost{n: 10, lost: 230 * time.Second, worst: 30 * time.Second, up: time.Hour}
+	for _, work := range [][]uint64{{0}, {0, 0}} {
+		rigs := make([]rigCost, len(work))
+		rigs[0] = toy
+		f := weigh(rigs, work)
+		if f != (costFigures{}) {
+			t.Errorf("work %v: got %+v, want all zero", work, f)
+		}
+	}
+	// A rig with work but no gaps yet: nothing has been lost.
+	if f := weigh([]rigCost{{up: time.Hour}}, []uint64{100}); f != (costFigures{}) {
+		t.Errorf("no gaps: got %+v", f)
 	}
 }
 
@@ -592,5 +697,87 @@ func TestRigOnFallbackMovesWhenItsScheduledGatewayIsReady(t *testing.T) {
 	case <-onTime.done:
 		t.Fatal("closed a rig that was already on its scheduled gateway")
 	default:
+	}
+}
+
+// A port with no miner behind it is placed like any other -- it needs a pool to
+// bind to if one turns up -- but it carries no hashrate, so it must not make a
+// pool look occupied. The case that used to go wrong: four ports, two of them
+// live, three pools. Counting the phantoms, the two real rigs were steered onto
+// the same pool on roughly a fifth of rotations while a pool sat empty.
+//
+// The bound is statistical, not zero, because the spreading is a tiebreak: a
+// rig whose deficit strongly favours one pool still takes it, phantoms or no.
+// Measured over 30 runs of 5,000 rotations: two ports, both live, no phantoms
+// at all -- 1.8% mean, 7.4% worst; four ports with two live, counting live
+// rigs only -- 2.1% and 6.6%, the same fleet in effect; counting the phantoms
+// -- 18.7% mean and never below 16.8%, with streaks of 29. The bound sits in
+// the gap. Dwells are drawn as a chain draws them, exponentially; a fixed
+// sawtooth of dwell lengths resonates with the scheduler as real block timing
+// does not.
+func TestPhantomPortsDoNotCrowdLiveRigsTogether(t *testing.T) {
+	co := newCoordinator(scheduleConfig(4, 3))
+	liveRigs := []int{1, 3}
+	for _, i := range liveRigs {
+		co.sessions[i] = []downstreamSession{&rigSession{}}
+		co.producing[i] = true
+	}
+	co.mu.Lock()
+	defer co.mu.Unlock()
+	const n = 4000
+	doubled := 0
+	for r := 0; r < n; r++ {
+		dwell := math.Max(60, math.Min(900, rand.ExpFloat64()*600))
+		for i, p := range co.cur {
+			co.delivered[i][p] += dwell
+		}
+		co.rotations++
+		co.assignLocked()
+		if co.cur[liveRigs[0]] == co.cur[liveRigs[1]] {
+			doubled++
+		}
+	}
+	if doubled > n*12/100 {
+		t.Fatalf("live rigs shared a pool on %d of %d rotations with a pool free", doubled, n)
+	}
+}
+
+// A rig its rotation has just emptied is still live: blocks bunch up, and one
+// arriving while the fleet is mid-reconnect must not see every port as a
+// phantom. One that has been gone longer than a rotation reconnect takes, or
+// that left on its own, is not.
+func TestLivenessCoversARotationReconnect(t *testing.T) {
+	co := newCoordinator(scheduleConfig(3, 2))
+	co.mu.Lock()
+	defer co.mu.Unlock()
+	co.sessions[0] = []downstreamSession{&rigSession{}}
+	co.rotating[1], co.waitingSince[1] = true, time.Now().Add(-5*time.Second)
+	co.rotating[2], co.waitingSince[2] = true, time.Now().Add(-2*maxRotationGap)
+	co.producing[0], co.producing[1], co.producing[2] = true, true, true
+	for i, want := range []bool{true, true, false} {
+		if got := co.liveLocked(i); got != want {
+			t.Errorf("rig %d: live = %v, want %v", i, got, want)
+		}
+	}
+	co.rotating[1] = false
+	if co.liveLocked(1) {
+		t.Error("a rig that left on its own is not on its way back")
+	}
+}
+
+// A miner that is connected but has never had a share accepted carries no
+// hashrate, so it occupies no pool -- the same as a port with nobody on it.
+// The case is real: a toy miner far too slow ever to find a share.
+func TestAConnectedMinerWithNoSharesOccupiesNothing(t *testing.T) {
+	co := newCoordinator(scheduleConfig(2, 2))
+	co.mu.Lock()
+	defer co.mu.Unlock()
+	co.sessions[0] = []downstreamSession{&rigSession{}}
+	if co.liveLocked(0) {
+		t.Error("a connected miner with no accepted work counted as occupying a pool")
+	}
+	co.producing[0] = true
+	if !co.liveLocked(0) {
+		t.Error("a connected miner with accepted work did not count")
 	}
 }

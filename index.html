@@ -438,6 +438,28 @@ header button[title], .tip[title] { cursor: pointer; }
   padding: 0.5rem 0.8rem; font-size: 0.74rem;
 }
 #reloadBanner.show { display: block; }
+/* What boot did to a pre-1.0 config file. Information, not an error: the
+   converted config is running. Gold only when it is running from memory and
+   the file still needs saving. */
+#convBanner {
+  display: none; margin: 0 auto 0.9rem; max-width: 1100px;
+  border: 1px solid var(--landmark); border-radius: 8px;
+  background: rgba(94,200,245,.06); color: var(--text);
+  padding: 0.5rem 0.8rem; font-size: 0.74rem;
+}
+#convBanner.show { display: block; }
+#convBanner.wait { border-color: var(--gold); background: rgba(242,193,78,.07); }
+#convBanner .convHead { display: flex; gap: 0.8rem; align-items: flex-start; }
+#convBanner .convHead span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#convBanner ul { margin: 0.4rem 0 0; padding-left: 1.2rem; color: var(--dim); }
+#convBanner li { overflow-wrap: anywhere; }
+/* Chrome, so styled like the header's controls rather than the browser's. */
+#convDismiss {
+  flex: none; background: none; border: 1px solid var(--border); border-radius: 6px;
+  color: var(--dim); font-family: inherit; font-size: 0.68rem; padding: 0.2rem 0.6rem;
+  cursor: pointer; text-transform: uppercase; letter-spacing: 0.08em;
+}
+#convDismiss:hover { color: var(--text); border-color: var(--heartbeat); }
 /* Not an error yet: a gateway that has not answered is usually one still
    starting. Nothing is mining meanwhile, so it still gets the banner. */
 #reloadBanner.wait {
@@ -551,7 +573,15 @@ header .help { margin-left: 0.35rem; }
    top, with its geometry measured from the nodes' own rects after every
    render. Measuring rather than assuming is what lets the same markup reflow
    from three columns to a vertical stack without any path going wrong. */
-#flowCard { border: 1px solid var(--border); border-radius: 8px; background: var(--fill); padding: 1.6rem 1.4rem; }
+/* The diagram has a floor on its width (the column minimums below, about
+   57rem), and below it the CARD scrolls sideways rather than the page.
+   Letting the grid push the page wider dragged every other section -- the
+   stats, the tables -- off the side of a narrow window with it. The tables
+   already scroll inside their own .scroll boxes; this is the same rule. */
+#flowCard {
+  border: 1px solid var(--border); border-radius: 8px; background: var(--fill); padding: 1.6rem 1.4rem;
+  overflow-x: auto;
+}
 #flow {
   position: relative; display: grid;
   /* Four content columns with the GAPS AS EXPLICIT TRACKS, which is the only
@@ -560,10 +590,13 @@ header .help { margin-left: 0.35rem; }
      width; the gateway-to-pool gap is a small fixed one. That hop is
      informational -- switchyard does not own it and cannot measure it -- so
      spending horizontal room on it starves the connections that matter. On a
-     narrow screen the difference is the whole diagram fitting or not. */
+     narrow screen the difference is the whole diagram fitting or not.
+     The flexible gaps never go below 3.25rem: that is the room a hashrate
+     label needs to sit between two cards (placeLabel), and since the card
+     scrolls rather than the page, a wider floor costs nothing elsewhere. */
   grid-template-columns:
-    minmax(10rem, 15rem) minmax(1.5rem, 1fr)
-    minmax(18rem, 26rem) minmax(1.5rem, 1fr)
+    minmax(10rem, 15rem) minmax(3.25rem, 1fr)
+    minmax(18rem, 26rem) minmax(3.25rem, 1fr)
     minmax(12rem, 17rem) 5rem
     minmax(9rem, 13rem);
   justify-content: space-between;
@@ -974,7 +1007,10 @@ details.sec > summary .label .hint { margin-left: 0.5rem; }
 
 /* ---- two tables side by side ---- */
 .pair { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 1.5rem; align-items: start; }
-@media (max-width: 1100px) { .pair { grid-template-columns: 1fr; } }
+/* minmax(0, ...) here as in the wide layout: a bare 1fr track cannot shrink
+   below its content's minimum width, so the widest table pushed the whole
+   page sideways on a phone instead of scrolling inside its own .scroll box. */
+@media (max-width: 1100px) { .pair { grid-template-columns: minmax(0, 1fr); } }
 .scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--fill); }
 table { border-collapse: collapse; width: 100%; font-size: 0.76rem; }
 th, td { text-align: left; padding: 0.4rem 0.75rem; white-space: nowrap; }
@@ -1152,6 +1188,10 @@ p.foot { font-size: 0.7rem; color: var(--sentinel); margin: 0.5rem 0 0; }
 
 <main>
   <div id="reloadBanner"></div>
+  <div id="convBanner" role="status">
+    <div class="convHead"><span id="convText"></span><button id="convDismiss" type="button">dismiss</button></div>
+    <ul id="convList"></ul>
+  </div>
   <div id="perfHud"></div>
   <div id="waitBanner"></div>
 
@@ -2203,6 +2243,7 @@ function refreshLinkLabels(d) {
   });
   linkLabels.forEach(function (l) {
     var v = vals[l.key];
+    if (v !== undefined && l.short) v = v.replace(/ TH\/s$/, "");
     // Written only when it differs. An identical assignment still counts as a
     // mutation and still costs a repaint of the text.
     if (v !== undefined && l.el.textContent !== v) l.el.textContent = v;
@@ -2754,6 +2795,74 @@ function drawLinks(d, entered, force) {
   // carrying work is noise obscuring signal, which is exactly backwards.
   var deferred = [];
 
+  // LABELS ARE PLACED, NOT PINNED.
+  //
+  // A fixed fraction along each link cannot be right for every geometry: the
+  // links into a gateway converge as they reach it, so labels at the same
+  // fraction stacked on each other and slid under the gateway cards, and a
+  // rig's label at the midpoint sat on the hub's caption. Each label instead
+  // tries positions along its own line, nearest the preferred one first, and
+  // takes the first that clears every card, caption and label already placed.
+  // This runs only when the diagram is rebuilt -- a rotation, a connect, a
+  // resize -- never on the steady poll, which only rewrites the numbers.
+  var blocked = [];
+  $("flow").querySelectorAll(".node, .colhead").forEach(function (n) {
+    var r = n.getBoundingClientRect();
+    if (r.width && r.height) {
+      blocked.push({ l: r.left - host.left - 2, r: r.right - host.left + 2,
+                     t: r.top - host.top - 2, b: r.bottom - host.top + 2 });
+    }
+  });
+  function clear(box) {
+    for (var i = 0; i < blocked.length; i++) {
+      var o = blocked[i];
+      if (box.l < o.r && box.r > o.l && box.t < o.b && box.b > o.t) return false;
+    }
+    return true;
+  }
+  function spotFor(t, path, len, prefer) {
+    // Room for the number to grow by a digit or two between rebuilds, since
+    // the steady poll rewrites it in place.
+    var half = t.getComputedTextLength() / 2 + 6;
+    var steps = [0, -0.12, 0.12, -0.24, 0.24, -0.36, 0.36, -0.48, 0.48, -0.6, 0.6];
+    for (var i = 0; i < steps.length; i++) {
+      var f = prefer + steps[i];
+      if (f < 0.06 || f > 0.94) continue;
+      var at = path.getPointAtLength(len * f);
+      // Above the line first, as it always was; below it before giving up on
+      // this spot.
+      for (var j = 0, dys = [-7, 15]; j < dys.length; j++) {
+        var box = { l: at.x - half, r: at.x + half, t: at.y + dys[j] - 10, b: at.y + dys[j] + 3 };
+        if (clear(box)) return { x: at.x, y: at.y + dys[j], box: box };
+      }
+    }
+    return null;
+  }
+  // Returns true when the label had to drop its unit to fit, so the steady
+  // poll keeps writing it that way.
+  function placeLabel(t, path, prefer) {
+    var len = path.getTotalLength();
+    var pick = spotFor(t, path, len, prefer), short = false;
+    if (!pick && / TH\/s$/.test(t.textContent)) {
+      // Between narrow columns a whole "0.99 TH/s" fits nowhere, but the
+      // number alone does: every card beside it already says TH/s.
+      t.textContent = t.textContent.replace(/ TH\/s$/, "");
+      short = true;
+      pick = spotFor(t, path, len, prefer);
+    }
+    if (!pick) {
+      // Nowhere is clear -- a very crowded diagram. The preferred spot is
+      // still the most sensible place to be crowded in.
+      var p0 = path.getPointAtLength(len * prefer);
+      var half = t.getComputedTextLength() / 2 + 6;
+      pick = { x: p0.x, y: p0.y - 7, box: { l: p0.x - half, r: p0.x + half, t: p0.y - 17, b: p0.y - 4 } };
+    }
+    t.setAttribute("x", pick.x);
+    t.setAttribute("y", pick.y);
+    blocked.push(pick.box);
+    return short;
+  }
+
   function add(fromEl, toEl, active, label, labelAt, labelKey) {
     var fr = fromEl.getBoundingClientRect(), tr = toEl.getBoundingClientRect();
     var a = anchor(fr, host, tr), b = anchor(tr, host, fr);
@@ -2781,17 +2890,17 @@ function drawLinks(d, entered, force) {
     }
 
     if (label) {
-      var at = p.getPointAtLength(p.getTotalLength() * (labelAt || 0.74));
       var t = svgEl("text", {
-        x: at.x, y: at.y - 7,
         "class": "linklabel" + (active ? " on" : ""),
         "text-anchor": "middle"
       });
       t.textContent = label;
-      // Remembered by the key its value comes from, so the next poll can write
-      // the new number straight into it.
-      if (labelKey) linkLabels.push({ key: labelKey, el: t });
       s.appendChild(t);
+      // Appended first: a text length can only be measured in the document.
+      var short = placeLabel(t, p, labelAt || 0.74);
+      // Remembered by the key its value comes from, so the next poll can write
+      // the new number straight into it -- in the form it was placed in.
+      if (labelKey) linkLabels.push({ key: labelKey, el: t, short: short });
       extras.push(t);
     }
     if (active) deferred.push((halo ? [halo, p] : [p]).concat(extras));
@@ -2878,12 +2987,12 @@ function drawLinks(d, entered, force) {
     if (carrying) {
       extras = flowGroup(s, path, null, curve(a, b), "pool:" + p.name, shares["pool:" + p.name], DOT_R_BEYOND, "pulse beyond");
     }
-    var at = path.getPointAtLength(path.getTotalLength() * 0.5);
     var t = svgEl("text", {
-      x: at.x, y: at.y - 7, "class": "linklabel beyond" + (cut ? " cut" : "") + (solo ? " solo" : ""), "text-anchor": "middle"
+      "class": "linklabel beyond" + (cut ? " cut" : "") + (solo ? " solo" : ""), "text-anchor": "middle"
     });
     t.textContent = solo ? "solo" : (cut ? "not connected" : "via DATUM");
     s.appendChild(t);
+    placeLabel(t, path, 0.5);
     extras.push(t);
     if (carrying) deferred.push([path].concat(extras));
   });
@@ -3446,6 +3555,58 @@ function renderPools(d) {
   }
 }
 
+// ---- config conversion notice ------------------------------------------------
+// Shown once after boot converted a pre-1.0 config, until dismissed. The log
+// has the same lines for anyone who never opens this page. Rebuilt only when
+// the conversion itself changes: the poll re-renders every two seconds.
+var convKey = null;
+function renderConversion(c) {
+  var key = c ? JSON.stringify(c) : "";
+  if (key === convKey) return;
+  convKey = key;
+  var el = $("convBanner");
+  el.classList.toggle("show", !!c);
+  if (!c) return;
+  el.classList.toggle("wait", !c.written);
+  // The file's own name only: inside a container the full path is one the
+  // operator cannot open, and the backup always sits beside the config.
+  var backup = c.backup ? c.backup.split(/[\\/]/).pop() : "";
+  var text;
+  if (c.written) {
+    text = "Your config predated switchyard 1.0 and was converted to the new format. "
+      + "The original is kept beside it as " + backup + ".";
+  } else if (backup) {
+    text = "Your config predates switchyard 1.0. Switchyard is running a converted copy in memory: "
+      + c.problem + ". The original is kept beside it as " + backup + ".";
+  } else {
+    text = "Your config predates switchyard 1.0. Switchyard is running a converted copy in memory, "
+      + "and left the file unchanged: " + c.problem + ". Keep a copy of the file, then "
+      + "CONFIGURE \u203a Save and apply writes the new format.";
+  }
+  $("convText").textContent = text;
+  var list = $("convList");
+  list.textContent = "";
+  (c.changes || []).forEach(function (ch) {
+    var li = document.createElement("li");
+    li.textContent = ch;
+    list.appendChild(li);
+  });
+}
+
+$("convDismiss").addEventListener("click", async function () {
+  $("convBanner").classList.remove("show");
+  try {
+    await fetch("/config/conversion/dismiss", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+    });
+  } catch (e) {
+    // Not dismissed after all: forget the key so the next poll shows it
+    // again, which is the honest outcome. On success the key stays, so a
+    // poll already in flight with the old notice cannot flash it back.
+    convKey = null;
+  }
+});
+
 // ---- main ------------------------------------------------------------------
 var latest = null;
 
@@ -3473,6 +3634,7 @@ function render(d) {
   banner.classList.toggle("show", !!bannerText);
   banner.classList.toggle("wait", !!d.gateWaiting && !d.gateRefused);
   if (bannerText && banner.textContent !== bannerText) banner.textContent = bannerText;
+  renderConversion(d.configConversion);
 
   // Unconfigured is a state, not an error. Showing a dashboard of dashes over
   // it would invite reading numbers that mean nothing yet.
@@ -3681,7 +3843,7 @@ function poll() {
       }
       // The server owns the cadence, so changing dashboardPollSeconds in
       // config.json takes effect on the next tick without touching this file.
-      var want = Math.max(500, (d.dashboardPollSeconds || 2) * 1000);
+      var want = Math.max(500, (d.dashboardPollSeconds || 0.5) * 1000);
       if (want !== pollEvery) {
         pollEvery = want;
         clearInterval(pollTimer);
@@ -5580,9 +5742,14 @@ var HELP_TEXT = {
     + "from the moment its socket closes until its own firmware has "
     + "reconnected and taken a job. That gap is pure loss and switchyard "
     + "cannot hurry it.</p>"
-    + "<p>The percentage is the share of all available rig-time lost this way, "
-    + "so it is directly comparable to hashrate: 1% here means 1% less work "
-    + "reached your pools than your hardware produced.</p>"
+    + "<p>Each gap is weighted by the hashrate of the rig that paid it, "
+    + "because a second is worth what that rig would have done in it. The "
+    + "percentage is the share of your hardware’s output lost this way: "
+    + "1% here means 1% less work reached your pools than your hardware "
+    + "could have delivered. The average is weighted the same way, so it is "
+    + "the reconnect your hashrate typically sits through.</p>"
+    + "<p>A rig with no accepted shares weighs nothing: it had nothing to "
+    + "lose.</p>"
     + "<p>Only gaps switchyard itself caused are counted. A miner that goes "
     + "away for its own reasons is excluded, as is any gap over a minute.</p>",
 

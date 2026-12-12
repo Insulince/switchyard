@@ -126,21 +126,111 @@ type coordinator struct {
 	// not close carries false, so shutdowns and config applies are excluded
 	// by construction rather than by anyone remembering to exclude them.
 	rotating []bool
-	cost     rotationCost
+
+	// producing[i] says rig i has had accepted work this run (since start or
+	// the last stats reset). Gathered by rotate from the links BEFORE it takes
+	// co.mu, so scheduling never reaches into a link's lock. See liveLocked.
+	producing []bool
+	cost      rotationCost
 }
 
-// rotationCost is what rotating has cost, measured.
+// rotationCost is what rotating has cost, measured per rig so that each rig's
+// loss can be weighted by its hashrate (see weigh).
 //
-// Grouped rather than loose on the coordinator because these counters are
-// measured AGAINST startedAt: status() divides total by elapsed x rigs. A
-// reset that moved the time base without clearing the numerator would divide
-// hours of accumulated loss by a near-zero elapsed and report an enormous
-// cost that decayed for the rest of the day -- on the one operation whose
-// entire purpose is a clean baseline. As one value they reset together.
+// Grouped rather than loose on the coordinator because these figures are
+// measured against the same time base as the share counters that weight them.
+// A reset that cleared one and not the other would divide hours of
+// accumulated loss by a near-zero denominator and report an enormous cost
+// that decayed for the rest of the day -- on the one operation whose entire
+// purpose is a clean baseline. As one value they reset together.
 type rotationCost struct {
-	n     int
-	total time.Duration
+	rigs []rigCost
+}
+
+type rigCost struct {
+	n     int           // rotation gaps timed
+	lost  time.Duration // their sum
 	worst time.Duration
+
+	// up is how long a miner has been on the port, closed intervals only;
+	// upSince is when the current one began, zero while the port is empty.
+	// Work divided by this is the rig's rate WHILE HASHING -- dividing by
+	// uptime instead would halve the rate of a rig that was switched off for
+	// half the run, and with it the weight of every gap it paid.
+	up      time.Duration
+	upSince time.Time
+}
+
+func newRotationCost(rigs int) rotationCost {
+	return rotationCost{rigs: make([]rigCost, rigs)}
+}
+
+// snapshot copies the figures with any interval still open closed at now, so
+// the caller can weigh them after letting go of co.mu.
+func (c rotationCost) snapshot(now time.Time) []rigCost {
+	out := make([]rigCost, len(c.rigs))
+	for i, r := range c.rigs {
+		if !r.upSince.IsZero() {
+			r.up += now.Sub(r.upSince)
+		}
+		out[i] = r
+	}
+	return out
+}
+
+// costFigures is rotation cost as the dashboard shows it.
+type costFigures struct {
+	n         int // gaps that carry weight: those of rigs with a rate
+	meanSecs  float64
+	worstSecs float64
+	pct       float64
+}
+
+// weigh turns per-rig gaps into the fleet's cost, each gap weighted by the
+// rate of the rig that paid it.
+//
+// A second of reconnect is worth what the rig would have done in it, so time
+// alone is the wrong unit: counted in seconds, a 12 TH/s rig and a 0.5 TH/s
+// one losing a second each are the same loss, and a toy miner that has never
+// found a share -- whose 23-second reconnects cost nothing at all -- once
+// tripled the average and quadrupled the percentage on its own. Weighting by
+// rate makes all of that fall out without naming any rig: a rig with no work
+// has no weight.
+//
+// The division is over the fleet, never per rig, so a rig with no work adds
+// zero above and below the line rather than dividing by its own zero. The
+// fleet's total is zero only before any share has landed, and then there is
+// nothing to report.
+//
+// work[i] is rig i's accepted work over the same period the gaps cover. Its
+// unit does not matter: it cancels.
+func weigh(rigs []rigCost, work []uint64) costFigures {
+	// lost is work the gaps cost; it is also the numerator of the weighted
+	// mean, whose denominator is the gaps' summed weight.
+	var lost, produced, weights float64
+	var f costFigures
+	for i, r := range rigs {
+		produced += float64(work[i])
+		if work[i] == 0 || r.up <= 0 || r.n == 0 {
+			continue
+		}
+		rate := float64(work[i]) / r.up.Seconds()
+		lost += rate * r.lost.Seconds()
+		weights += rate * float64(r.n)
+		f.n += r.n
+		if s := r.worst.Seconds(); s > f.worstSecs {
+			f.worstSecs = s
+		}
+	}
+	if weights > 0 {
+		f.meanSecs = lost / weights
+	}
+	// Lost over what was possible -- what reached the pools plus what the
+	// gaps cost -- so 1% means 1% of the hardware's output never got there.
+	if produced+lost > 0 {
+		f.pct = lost / (produced + lost) * 100
+	}
+	return f
 }
 
 // maxRotationGap bounds what counts as a rotation reconnect.
@@ -164,10 +254,12 @@ func newCoordinator(cfg config) *coordinator {
 		waitingSince: filledNow(len(cfg.Rigs)),
 		everSeen:     make([]bool, len(cfg.Rigs)),
 		rotating:     make([]bool, len(cfg.Rigs)),
+		producing:    make([]bool, len(cfg.Rigs)),
 		targets:      cfg.targets(),
 		delivered:    make([][]float64, len(cfg.Rigs)),
 		cur:          make([]int, len(cfg.Rigs)),
 	}
+	co.cost = newRotationCost(len(cfg.Rigs))
 	for i := range co.delivered {
 		co.delivered[i] = make([]float64, len(cfg.Pools))
 	}
@@ -236,7 +328,7 @@ const spreadDwells = 0.25
 //	behind[rig][p] = target[p] * sum(delivered[rig]) - delivered[rig][p]
 //
 // and the rig goes to the pool furthest behind, less a small preference for pools
-// no other rig has been sent to this round (see spreadDwells). Rigs can share a
+// no other LIVE rig has been sent to this round (see spreadDwells and liveLocked). Rigs can share a
 // pool while others sit empty when their deficits say so; that is accepted, because
 // each rig holding the split on its own is what makes the hashrate hold it too.
 //
@@ -269,6 +361,20 @@ func (co *coordinator) assignLocked() {
 		return
 	}
 	penalty := spreadDwells * co.avgDwellLocked()
+	// Only rigs with hardware behind them occupy a pool. A port nobody is
+	// pointed at is still placed -- it must have somewhere to bind if a miner
+	// turns up -- but it carries no hashrate, so letting it count toward sent
+	// would steer real rigs away from a pool that is in fact empty and onto
+	// one another. Measured: 4 ports, 2 live, 3 pools doubled the live rigs up
+	// on 18.5% of rotations, in streaks as long as 19; counting live rigs only,
+	// never. When nothing is live -- startup, before any miner has connected --
+	// every port counts, so the opening placement still spreads.
+	live := make([]bool, nR)
+	anyLive := false
+	for i := range live {
+		live[i] = co.liveLocked(i)
+		anyLive = anyLive || live[i]
+	}
 	sent := make([]int, nP)
 	cands := make([]int, 0, nP)
 	// Randomised rig order so no rig always gets first pick of the empty pools.
@@ -297,8 +403,56 @@ func (co *coordinator) assignLocked() {
 		}
 		p := cands[rand.IntN(len(cands))]
 		co.cur[i] = p
-		sent[p]++
+		if live[i] || !anyLive {
+			sent[p]++
+		}
 	}
+}
+
+// liveLocked says whether rig i has hashrate behind it for scheduling purposes:
+// it has had work accepted this run, AND a miner is connected now or the rig
+// was emptied by a rotation recent enough that its miners are on their way back.
+//
+// Accepted work is the test because occupying a pool means carrying hashrate
+// to it, not holding a socket. A miner that connects and never finds a share
+// -- a toy, a box far too slow for the difficulty -- carries nothing, and
+// counting it would steer real rigs off a pool that is in fact empty, exactly
+// as a port with no miner at all did. A real rig counts from its first
+// accepted share, a minute or so after it first connects; until then it is
+// placed like anything else, only without crowding the others.
+//
+// The reconnect half matters because blocks are not evenly spaced. One that
+// lands seconds after the last finds the fleet mid-reconnect, every port
+// briefly empty, and treating them all as phantoms would throw away the
+// spreading on exactly the rotations that come in bursts. maxRotationGap is
+// the same line the rotation-cost figure draws: a miner back inside it paid
+// the rotation's price, one later than that was gone for its own reasons.
+// Caller holds co.mu.
+func (co *coordinator) liveLocked(i int) bool {
+	if !co.producing[i] {
+		return false
+	}
+	if len(co.sessions[i]) > 0 {
+		return true
+	}
+	return co.rotating[i] && time.Since(co.waitingSince[i]) <= maxRotationGap
+}
+
+// producingRigs reports which rigs have had any work accepted this run, from
+// the links' own counters. Takes each link's lock in turn, so the caller must
+// NOT hold co.mu.
+func (co *coordinator) producingRigs() []bool {
+	out := make([]bool, len(co.ups))
+	now := time.Now()
+	for i := range co.ups {
+		for j := range co.ups[i] {
+			if co.ups[i][j].statsAt(now).work > 0 {
+				out[i] = true
+				break
+			}
+		}
+	}
+	return out
 }
 
 // avgDwellLocked is the mean time between rotations, which sizes spreadDwells to
@@ -530,8 +684,11 @@ func (co *coordinator) rotate(reason string) {
 			co.ups[i][j].sealDwell()
 		}
 	}
+	// Outside co.mu for the same reason: it reads every link's counters.
+	producing := co.producingRigs()
 
 	co.mu.Lock()
+	co.producing = producing
 	now := time.Now()
 	// Credit the dwell that just ended before the placement changes, so the new
 	// assignment is computed against who is actually behind as of this instant.
@@ -605,8 +762,14 @@ func (co *coordinator) resetStats() {
 	co.mu.Lock()
 	co.startedAt = time.Now()
 	co.rotationsAtReset = co.rotations
-	// With the time base. See rotationCost.
-	co.cost = rotationCost{}
+	// With the time base. See rotationCost. A miner connected across the
+	// reset starts its hashing clock now, as its share counters just did.
+	co.cost = newRotationCost(len(co.cfg.Rigs))
+	for i, ss := range co.sessions {
+		if len(ss) > 0 {
+			co.cost.rigs[i].upSince = co.startedAt
+		}
+	}
 	co.mu.Unlock()
 	log.Printf("statistics reset; sessions and placement untouched")
 }
@@ -677,6 +840,7 @@ func (co *coordinator) setSession(rigIdx int, s downstreamSession) {
 	if len(co.sessions[rigIdx]) == 0 {
 		co.recordRotationGapLocked(rigIdx)
 		co.waitingSince[rigIdx] = time.Time{}
+		co.cost.rigs[rigIdx].upSince = time.Now()
 	}
 	co.sessions[rigIdx] = append(co.sessions[rigIdx], s)
 	co.everSeen[rigIdx] = true
@@ -698,10 +862,11 @@ func (co *coordinator) recordRotationGapLocked(rigIdx int) {
 	if gap > maxRotationGap {
 		return
 	}
-	co.cost.n++
-	co.cost.total += gap
-	if gap > co.cost.worst {
-		co.cost.worst = gap
+	rc := &co.cost.rigs[rigIdx]
+	rc.n++
+	rc.lost += gap
+	if gap > rc.worst {
+		rc.worst = gap
 	}
 }
 
@@ -752,6 +917,10 @@ func (co *coordinator) clearSession(rigIdx int, s downstreamSession) {
 			// means recording it about a different moment.
 			co.waitingSince[rigIdx] = time.Now()
 			co.rotating[rigIdx] = s.rotatedByUs()
+			if rc := &co.cost.rigs[rigIdx]; !rc.upSince.IsZero() {
+				rc.up += co.waitingSince[rigIdx].Sub(rc.upSince)
+				rc.upSince = time.Time{}
+			}
 		}
 		break
 	}
@@ -891,6 +1060,10 @@ type statusDoc struct {
 	GateWaiting string `json:"gateWaiting,omitempty"`
 	GateRefused string `json:"gateRefused,omitempty"`
 
+	// ConfigConversion is what boot did to a pre-1.0 config file, until the
+	// operator dismisses it. Filled in by the server, like ReloadError.
+	ConfigConversion *configConversion `json:"configConversion,omitempty"`
+
 	// Configured is false when there are no rigs or no pools. Not an error --
 	// it is what a fresh install looks like, and it is what makes the page
 	// show a setup form instead of an empty dashboard.
@@ -914,10 +1087,12 @@ type statusDoc struct {
 	TotalThs             float64   `json:"totalThs"`
 	TotalNowThs          float64   `json:"totalNowThs"`
 
-	// What rotating has actually cost, measured. Reconnects is how many
-	// rotation-caused gaps have been timed; the mean and worst are those gaps
-	// in seconds; CostPct is the share of all available rig-time lost to
-	// them. Zero until the first rig has been rotated and come back.
+	// What rotating has actually cost, measured and weighted by hashrate (see
+	// weigh). Reconnects is how many rotation-caused gaps count -- those of
+	// rigs with accepted work; the mean is those gaps in seconds, each weighted
+	// by its rig's rate, and the worst is the longest of them; CostPct is the
+	// share of the hardware's output lost to them. Zero until a rig with work
+	// has been rotated and come back.
 	Reconnects            int     `json:"reconnects"`
 	ReconnectMeanSeconds  float64 `json:"reconnectMeanSeconds"`
 	ReconnectWorstSeconds float64 `json:"reconnectWorstSeconds"`
@@ -988,23 +1163,8 @@ func (co *coordinator) status() statusDoc {
 	now := time.Now()
 	elapsed := now.Sub(co.startedAt)
 
-	// What rotating has cost so far.
-	//
-	// The denominator is rig-time, not wall-time: with two rigs, two seconds
-	// lost by each is four rig-seconds gone out of every two seconds the
-	// process has been up per rig. Expressing it that way makes the figure
-	// directly comparable to the hashrate it describes -- a 1% cost means 1%
-	// less hashrate reaching pools than the hardware produced.
-	var reconnectMean float64
-	if co.cost.n > 0 {
-		reconnectMean = co.cost.total.Seconds() / float64(co.cost.n)
-	}
-	// No guard on n: with nothing measured total is zero, and zero over any
-	// elapsed is the zero this should report.
-	var rotationCostPct float64
-	if rigSeconds := elapsed.Seconds() * float64(len(co.cfg.Rigs)); rigSeconds > 0 {
-		rotationCostPct = co.cost.total.Seconds() / rigSeconds * 100
-	}
+	// Weighed below, once each rig's work has been read from its links.
+	cost := co.cost.snapshot(now)
 
 	doc := statusDoc{
 		// EMPTY, NEVER NIL.
@@ -1015,27 +1175,23 @@ func (co *coordinator) status() statusDoc {
 		// threw before the page could decide what to render, so a perfectly
 		// legible half-finished setup came up as a blank skeleton with no
 		// error anywhere. Emitting [] costs nothing and removes the case.
-		Rigs:                  []rigStatus{},
-		Pools:                 []poolStatus{},
-		Version:               versionString(),
-		Configured:            co.cfg.configured(),
-		Step:                  co.step,
-		Rotations:             co.rotations,
-		BandRotations:         co.rotations - co.rotationsAtReset,
-		LastPrevhash:          co.lastPrevhash,
-		TipHeight:             co.tipHeightFor(co.lastPrevhash),
-		LastRotate:            co.lastRotate,
-		MinDwellSeconds:       co.cfg.MinDwellSeconds,
-		MaxDwellSeconds:       co.cfg.MaxDwellSeconds,
-		DashboardPollSeconds:  co.cfg.DashboardPollSeconds,
-		RateWindowSecs:        int(rateWindow / time.Second),
-		StartedAt:             co.startedAt,
-		Now:                   now,
-		ElapsedSeconds:        elapsed.Seconds(),
-		Reconnects:            co.cost.n,
-		ReconnectMeanSeconds:  reconnectMean,
-		ReconnectWorstSeconds: co.cost.worst.Seconds(),
-		RotationCostPct:       rotationCostPct,
+		Rigs:                 []rigStatus{},
+		Pools:                []poolStatus{},
+		Version:              versionString(),
+		Configured:           co.cfg.configured(),
+		Step:                 co.step,
+		Rotations:            co.rotations,
+		BandRotations:        co.rotations - co.rotationsAtReset,
+		LastPrevhash:         co.lastPrevhash,
+		TipHeight:            co.tipHeightFor(co.lastPrevhash),
+		LastRotate:           co.lastRotate,
+		MinDwellSeconds:      co.cfg.MinDwellSeconds,
+		MaxDwellSeconds:      co.cfg.MaxDwellSeconds,
+		DashboardPollSeconds: co.cfg.DashboardPollSeconds,
+		RateWindowSecs:       int(rateWindow / time.Second),
+		StartedAt:            co.startedAt,
+		Now:                  now,
+		ElapsedSeconds:       elapsed.Seconds(),
 	}
 	active := make([]int, len(co.cfg.Rigs))
 	sessions := make([][]downstreamSession, len(co.sessions))
@@ -1083,6 +1239,7 @@ func (co *coordinator) status() statusDoc {
 
 	var totalWork uint64
 	var totalChunkSq float64
+	rigWorks := make([]uint64, len(co.cfg.Rigs))
 	for i, rig := range co.cfg.Rigs {
 		rs := rigStatus{
 			Name:       co.rigLabel(i),
@@ -1161,12 +1318,19 @@ func (co *coordinator) status() statusDoc {
 			}
 		}
 		rs.Ths = thsFromWork(rigWork, elapsed)
+		rigWorks[i] = rigWork
 		totalWork += rigWork
 		doc.Rigs = append(doc.Rigs, rs)
 		doc.TotalNowThs += rs.NowThs
 	}
 
 	doc.TotalThs = thsFromWork(totalWork, elapsed)
+
+	cf := weigh(cost, rigWorks)
+	doc.Reconnects = cf.n
+	doc.ReconnectMeanSeconds = cf.meanSecs
+	doc.ReconnectWorstSeconds = cf.worstSecs
+	doc.RotationCostPct = cf.pct
 
 	// The band applies from the first share, with no warm-up. The balance
 	// scheduler has no cycle to wait for, and few dwells already make the band

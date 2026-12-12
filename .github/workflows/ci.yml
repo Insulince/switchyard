@@ -1,12 +1,21 @@
-# Runs on every push and pull request.
-# It is the minimum that lets a pull request prove itself without
-# a maintainer having to build it by hand.
+# Runs on every push to any branch, and on pull requests.
+#
+# EVERY BRANCH, not just master. A branch is where the work happens, and a
+# check that first runs when the branch lands on master has already missed its
+# chance: the release workflow runs on a tag, so the first failure would be a
+# spent version. Opening a pull request just to get the checks is ceremony in a
+# single-maintainer repo, so a push is enough.
+#
+# workflow_dispatch adds a manual "Run workflow" button (or
+# `gh workflow run ci.yml --ref <branch>`) for re-running a branch without
+# pushing anything. GitHub only offers it once this file is on the default
+# branch.
 name: ci
 
 on:
   push:
-    branches: [master, main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   check:

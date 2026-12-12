@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 )
 
@@ -68,11 +69,13 @@ type poolLink interface {
 	// surface, mirroring attach/detach/submit for a session that renders the work
 	// itself. Both link types implement them: an SV2 pool relays unchanged, an
 	// SV1 pool synthesises an sv2Work from its stratum state and translates the
-	// share back to a mining.submit. One miner per port, so a canonical bind and
-	// an SV1 bind are mutually exclusive.
-	attachCanon(d canonDownstream) (sv2Work, bool)
+	// share back to a mining.submit. Canonical and SV1 miners share a link's
+	// extranonce space by the one rule in slots.go; need is the device's
+	// min_extranonce_size, and submitCanon names the submitting miner so its
+	// slot byte can be put back.
+	attachCanon(d canonDownstream, need int) (canonBind, error)
 	detachCanon(d canonDownstream)
-	submitCanon(jobID uint32, nonce, ntime uint64, extranonce []byte) (<-chan sv2SubmitResult, error)
+	submitCanon(d canonDownstream, jobID uint32, nonce, ntime uint64, extranonce []byte) (<-chan sv2SubmitResult, error)
 
 	// sealDwell closes the current fairness chunk and starts the next. Called on
 	// every rotation, for every link, including idle ones (whose chunk is zero).
@@ -90,6 +93,20 @@ type poolLink interface {
 	// the self-reported outbound list. Read under the link's own lock.
 	connInfo() linkConn
 }
+
+// canonBind is what an SV2 miner is granted on binding: the current work, with
+// ExtranoncePrefix set to the miner's OWN prefix (the gateway's plus its slot
+// byte, unless it holds the whole space), and how many bytes it rolls.
+type canonBind struct {
+	work  sv2Work
+	size  int
+	whole bool // it holds the link's whole extranonce, and so the port
+}
+
+// errLinkNotReady is a bind refused because the link cannot carry a miner yet:
+// no session, or no translatable work. Distinct from a slot refusal, which says
+// why in its own words.
+var errLinkNotReady = errors.New("link not ready")
 
 // linkConn is one link's view of its outbound socket, for outbound(). It is a
 // snapshot taken under the link's lock rather than a window onto live fields, so

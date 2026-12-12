@@ -28,6 +28,7 @@ neither knows nor cares which pools you use.
 **[What it costs](#what-this-costs-you)** · **[What you need](#what-you-need)** ·
 **[Gateway requirement](#one-requirement-on-your-gateways)** ·
 **[Solo gateway](#solo-gateway)** · **[Custom split](#custom-split)** ·
+**[Stratum V2](#stratum-v2)** ·
 **[Running it](#running-it)** · **[Configuring it](#configuring-it)** ·
 **[Behaviour worth knowing](#behaviour-worth-knowing)** ·
 **[Rented hashrate](#rented-hashrate)** ·
@@ -112,7 +113,9 @@ be re-addressed — a proxy cannot remap it, the hash would be wrong. So a rig
 session is bound to one gateway for its lifetime, and rotation means ending it.
 `mining.set_extranonce` would avoid the drop but depends on firmware support
 that varies. Every rotation reconnects every rig, including one the scheduler
-sends back to the pool it was already on.
+sends back to the pool it was already on. A rig on [Stratum V2](#stratum-v2) is
+no different: the channel's `extranonce_prefix` plays the part of
+`extranonce1`, so an SV2 rig reconnects on every rotation too.
 
 ---
 
@@ -336,7 +339,7 @@ address. Give it its own coinbase tag, as with any gateway.
 
 Add it with **Add solo gateway** in **Configure**, or in `config.json`:
 
-    { "solo": true, "host": "gw-solo", "port": 23339, "statusPort": 7157 }
+    { "solo": true, "host": "gw-solo", "port": 23339, "statusPort": 7157, "protocol": "sv1" }
 
 It has no name, because there is no pool to name. The dashboard calls it
 **solo**, and in place of a pool card it draws **Network** with your odds of a
@@ -415,6 +418,118 @@ So falling outside the band is real evidence of a problem, but sitting inside it
 is not a measure of precision. For that, read the figures beside each bar. Very
 small targets are the exception early on: one dwell can overshoot them enough to
 read red for a while.
+
+---
+
+## Stratum V2
+
+Switchyard speaks Stratum V1 and Stratum V2's Mining Protocol, on both sides:
+to your miners and to your gateways. Each rig port and each pool picks its own
+protocol, and any mix works. A rig on SV1 can mine to a gateway on SV2 and the
+other way round; switchyard translates. Nothing else about switchyard changes
+with the protocol: the schedule, the mesh, the split, and the reconnect on every
+rotation are the same.
+
+**What SV2 changes is the wire.**
+
+- **Smaller.** SV2 sends fixed binary frames where SV1 sends JSON text: about
+  half the bytes for the same work.
+- **Private.** Every SV2 connection is encrypted (a Noise handshake), so jobs,
+  shares and worker names are not readable on the wire.
+- **Authenticated.** Each SV2 server proves its identity with a key the client
+  has pinned. A connection that reaches the wrong server fails its handshake
+  instead of quietly mining there.
+
+None of this changes what gets mined or who gets paid: DATUM still builds every
+template, and SV2 here is only the Mining Protocol, without Job Declaration or
+Template Distribution. On a network you run yourself, between machines you run
+yourself, the gains are modest. The reason to move anyway is timing. SHA256d
+mining has had SV2 for years and is still mostly on SV1, because the installed
+base made switching hard. XBT's hardware is young enough to start on the better
+wire instead.
+
+### Two hops, chosen separately
+
+```
+            rig hop                       gateway hop
+ miner ──────────────────▶ switchyard ──────────────────▶ gateway
+        rigs[].protocol                  pools[].protocol
+```
+
+| Hop | What it needs | What changes on your miners |
+|---|---|---|
+| **Gateway hop** | A gateway built with SV2 (see [Getting an SV2 gateway](#getting-an-sv2-gateway)) and its public key in switchyard's config | Nothing. They stay on SV1 if they are on SV1. |
+| **Rig hop** | A miner that speaks SV2: native firmware, or a translator running on the miner itself | The miner points at switchyard over SV2 |
+
+The gateway hop is the easy one, since it touches no mining hardware, so start
+there. The rig hop is for miners that already speak SV2, or for operators
+willing to run the translator on the box (see
+[SV2 on an SV1 miner](#sv2-on-an-sv1-miner)).
+
+### Keys: one per hop, never the same one
+
+An SV2 client pins the *public* key of the server it connects to. There are two
+servers on the path, so there are two keys, and each hop pins its own.
+
+- **Gateway hop: switchyard pins the gateway's key.** The gateway holds its own
+  `authority_secret_key` and logs the matching public key when it starts
+  (`Stratum V2 authority public key (configure this on miners): …`). Put that
+  public key in the pool's `authorityKey`. In **Configure**, **Verify** does a
+  real handshake with the gateway against the key you entered, and only the
+  gateway's actual key passes it.
+- **Rig hop: your miner pins switchyard's key.** For an SV2 rig, switchyard is
+  the server, so it has its own identity on that port: the rig's
+  `authoritySecret`. **Configure** generates one and shows its public key on
+  the rig, with a copy button. That is the key the miner pins. **Not** the
+  gateway's: the miner's connection ends at switchyard, and switchyard opens
+  its own to the gateway.
+
+Every SV2 rig port has its own secret, and the file holding them is written
+readable by its owner only. The dashboard shows only the public halves; a secret
+generated in **Configure** goes straight into `config.json` and never reaches
+the browser.
+
+### Getting an SV2 gateway
+
+Stock DATUM Gateway speaks SV1 only. The SV2 Mining Protocol for XBT is proposed
+upstream in [CONVOY DATUM Gateway PR #60](https://github.com/CONVOYMining/datum_gateway/pull/60),
+and lives on [the `sv2` branch of this author's gateway fork](https://github.com/Insulince/datum_gateway/tree/sv2)
+until it lands. It is compiled out by default and off until a port is configured.
+The branch's README covers building it (`-DENABLE_SV2=ON`, with libsecp256k1 0.4
+or newer, or `docker build --build-arg ENABLE_SV2=ON`) and the `stratum_v2`
+section that turns it on:
+
+```json
+"stratum_v2": {
+    "listen_port": 23336,
+    "authority_secret_key": "64 hex characters"
+}
+```
+
+Generate the secret with `openssl rand -hex 32` and keep it as private as the
+RPC password. Then point the pool's `port` in switchyard at the gateway's SV2
+`listen_port`, set `"protocol": "sv2"`, and add its `authorityKey`.
+
+Everything in [One requirement on your gateways](#one-requirement-on-your-gateways)
+and [DATUM only, and it checks](#datum-only-and-it-checks) applies to an SV2
+gateway unchanged. Both checks read the gateway's status page, whatever the
+miners speak.
+
+### SV2 on an SV1 miner
+
+Most XBT miners today ship SV1 firmware. The
+[datum-sv2-toolkit](https://github.com/Insulince/datum-sv2-toolkit) has an
+on-miner [translator](https://github.com/Insulince/datum-sv2-toolkit/tree/master/sv2translator):
+the stock miner talks SV1 to it over the box's own loopback, and only SV2 leaves
+the box. It needs a root shell on the miner, so it is for operators comfortable
+doing that. [`minerctl`](https://github.com/Insulince/datum-sv2-toolkit/tree/master/minerctl)
+can install it on the Goldshell HS boxes it has been tried on; it is more a
+record of how to do it than a tool that will do it for you, and other hardware
+takes manual work.
+
+One SV2 detail for ports holding several miners: an SV2 miner that asks for the
+whole extranonce (a `min_extranonce_size` of 8) is given it. That miner then has
+the port to itself, since there is no byte left to give a second one.
 
 ---
 
@@ -530,32 +645,58 @@ typo fails loudly instead of being ignored.
 
 ```json
 {
-  "statusListen": ":7160",
+  "configVersion": 1,
   "pools": [
-    { "name": "Pool A", "host": "gw-a", "port": 23336, "statusPort": 7154 }
+    { "name": "Pool A", "host": "gw-a", "port": 23336, "statusPort": 7154, "protocol": "sv1" }
   ],
   "rigs": [
-    { "listen": "0.0.0.0:23401" }
+    { "port": 23401, "protocol": "sv1" }
   ]
 }
 ```
 
 | Field | Default | What it is |
 |---|---|---|
-| `statusListen` | `:7160` | Dashboard address. See the security note below before exposing it. |
-| `pools[].name` | — | A label for the dashboard. **Configure** reads it from the gateway's coinbase tag. Not allowed on a solo entry. |
-| `pools[].host` | — | The gateway's address — container name, hostname or IP. |
+| `configVersion` | — | The format the file is written in, currently `1`. See [Upgrading from before 1.0](#upgrading-from-before-10). |
+| `dashboardPort` | `7160` | The dashboard's port. |
+| `dashboardHost` | `""` (every interface) | Where the dashboard listens. Set `127.0.0.1` to keep it off the LAN — see the security note below before exposing it. |
+| `pools[].name` | — | A label for the dashboard. **Configure** reads it from the gateway's coinbase tag. Optional — an unnamed pool is labelled by its address. Not allowed on a solo entry, and `solo` is reserved. |
+| `pools[].host` | `127.0.0.1` | The gateway's address — container name, hostname or IP. |
 | `pools[].port` | — | The gateway's **stratum** port (DATUM default `23334`). |
 | `pools[].statusPort` | — | The gateway's **status page** port (`7152` in DATUM's example config; the default is `0`, disabled, so make sure it is set). Required — it is how switchyard shows what the pool actually accepted. |
+| `pools[].protocol` | — | `sv1` or `sv2`: how switchyard talks to this gateway. Required; there is no default. |
+| `pools[].authorityKey` | — | The gateway's SV2 authority public key, as the gateway prints it. Required for `sv2`, refused for `sv1`. It is how switchyard knows it is talking to your gateway. |
 | `pools[].solo` | `false` | Marks the [solo gateway](#solo-gateway). One at most. |
 | `pools[].share` | — | This pool's target percentage, 0 to 100. Set on every pool or none; see [Custom split](#custom-split). |
-| `rigs[].listen` | — | This rig's port. **Configure** suggests the next free one from 23401 up. |
+| `rigs[].port` | — | This rig's port, on every interface. **Configure** suggests the next free one from 23401 up. |
+| `rigs[].protocol` | — | `sv1` or `sv2`: how the miner on this port talks to switchyard. Required; there is no default. |
+| `rigs[].authoritySecret` | — | switchyard's own SV2 identity on this port, a 32-byte hex secret whose public half the miner pins. Required for `sv2`, refused for `sv1`. **Configure** generates one; the file is written readable by its owner only. |
 | `minDwellSeconds` | `60` | Floor on a rotation slot, so fast blocks don't spend more time reconnecting than hashing. |
 | `maxDwellSeconds` | `900` | Ceiling: if no block has arrived by then, rotate anyway. |
-| `pollSeconds` | `2` | Dashboard refresh. |
-| `gatewayPollSeconds` | `30` | How often gateway status pages are read. While a dashboard has the **shares** flow mode open, they are also read four times a second, for as long as it stays open. |
+| `dashboardPollSeconds` | `0.5` | Dashboard refresh. Floor `0.5`. |
+| `gatewayPollSeconds` | `5` | How often gateway status pages are read. Floor `5`. While a dashboard has the **shares** flow mode open, they are also read four times a second, for as long as it stays open. |
 | `dialTimeoutSeconds` | `10` | Upstream connect timeout. |
-| `versionRollingMask` | `""` (off) | Leave empty unless **every** rig uses version rolling — see below. |
+
+### Upgrading from before 1.0
+
+A file with no `configVersion` was written for an earlier switchyard. On
+startup switchyard converts it to the 1.0 format, keeps the original beside it
+as `config.json.pre-v1-<time>.bak`, and logs every change it made; the
+dashboard shows the same list until you dismiss it. What changes:
+
+- `statusListen` becomes `dashboardPort`, plus `dashboardHost` when it named
+  one address.
+- `pollSeconds` becomes `dashboardPollSeconds`.
+- Each rig's `listen` becomes `port`.
+- Every pool and rig gets `"protocol": "sv1"`, the only protocol before 1.0.
+- `versionRollingMask` is removed. Version rolling is not supported.
+
+It refuses to start, changing nothing, on the two old settings it cannot carry
+over — a `versionRollingMask` that is not empty, and a rig listening on one
+address rather than all of them — and on a file that mixes old keys with new
+ones, which is a half-edited file rather than either format. If the backup cannot be written, the file is
+left as it was and switchyard runs on the converted copy in memory, saying so;
+**Configure → Save and apply** then writes the new format.
 
 Pools and rigs are drawn in the order they appear in the file. To change it, drag
 a card's handle in **Configure**, or focus the handle and use the arrow keys.
@@ -676,6 +817,12 @@ slice of shares elsewhere.
   port with several miners, where one name goes upstream for all of them, the
   dashboard shows both the name each miner sent and the name that went upstream.
   A substitution nobody can see is indistinguishable from one nobody agreed to.
+- **SV2 does not change this.** Encryption and keys are per hop. Your SV2
+  miner proves it reached *switchyard*, and switchyard proves it reached your
+  gateway. Nothing proves to the miner what switchyard did in between, and no
+  protocol could: a proxy reads the shares by definition. The checks below
+  still apply, because they look at what your gateway and your pool recorded,
+  not at the wire.
 - **Every outbound connection is listed.** The dashboard's *Outbound
   connections* panel shows every socket switchyard holds to another machine.
   The complete set should be your gateways and nothing else. No telemetry, no
@@ -719,12 +866,12 @@ own gateway and their own pool.
 ### The rest of the surface
 
 - **The dashboard has no authentication and listens on every interface by
-  default.** `statusListen` defaults to `:7160` because the common case is a
-  container or headless box, where binding to `127.0.0.1` makes the page
-  unreachable from the machine you are sitting at. The cost is that anyone who
-  can reach the port can rewrite `config.json`. On an untrusted network, set
-  `127.0.0.1:7160` and use an SSH tunnel, or put it behind an authenticating
-  proxy.
+  default.** `dashboardHost` is empty, meaning every interface, because the
+  common case is a container or headless box, where binding to `127.0.0.1`
+  makes the page unreachable from the machine you are sitting at. The cost is
+  that anyone who can reach the port can rewrite `config.json`. On an untrusted
+  network, set `dashboardHost` to `127.0.0.1` and use an SSH tunnel, or put it
+  behind an authenticating proxy.
 - **Anyone who can reach the dashboard can make switchyard read your gateways
   four times a second**, by holding the shares stream (`/shares/stream`) open —
   the same small status-page read it always does, just often. That stream also
@@ -783,9 +930,10 @@ Tagged releases publish checksums, binaries for linux (amd64/arm64), macOS
 (arm64) and Windows (amd64), and a multi-arch image to
 `ghcr.io/insulince/switchyard`. A working-tree build honestly reports `dev`.
 
-[SemVer](https://semver.org/). While the major version is `0`, the shape of
-`config.json` may change between minor releases — switchyard will tell you at
-startup if it no longer understands your file.
+[SemVer](https://semver.org/). `config.json` carries its own format version,
+`configVersion`; a file from an older switchyard is converted on startup (see
+[Upgrading from before 1.0](#upgrading-from-before-10)), and one from a newer
+switchyard is refused rather than misread.
 
 ## Contributing
 

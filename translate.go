@@ -32,7 +32,8 @@ import (
 const xbtVersion uint32 = 0xa0000000
 
 // xbtExtranonceSize is the extranonce2 size an XBT gateway hands out (8 bytes),
-// of which switchyard keeps 0 in the one-miner-per-port case. SV1 reports it in
+// of which switchyard keeps 1 per miner (slots.go), or 0 for an SV2 device that
+// asked to roll all 8 and so holds the port alone. SV1 reports it in
 // the subscribe result; SV2 reports it in OpenExtendedMiningChannel.Success. It is
 // named here as the default for a job built from a source that did not carry it.
 const xbtExtranonceSize = 8

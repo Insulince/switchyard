@@ -89,12 +89,21 @@ func main() {
 	// dashboard's save button is just a thing that writes the file and asks
 	// for another pass.
 	for {
-		cfg, err := loadConfig(*configPath)
+		cfg, conv, err := readConfig(*configPath)
 		if err != nil {
 			// Only reachable at cold boot with a corrupt file: a reload can
 			// only follow a config that was validated before being written.
 			log.Fatalf("config: %v", err)
 		}
+		// A pre-1.0 file is converted here and only here: written back with
+		// the original kept beside it, logged line by line, and handed to the
+		// dashboard for a one-time notice. A pass that reads a current file
+		// clears any notice, since a save is what usually caused that pass.
+		if conv != nil {
+			persistConversion(*configPath, cfg, conv, time.Now())
+			logConversion(log.Printf, *configPath, conv)
+		}
+		srv.setConversion(conv)
 
 		if err := srv.listen(cfg.dashboardAddr()); err != nil {
 			log.Fatalf("%v", err)

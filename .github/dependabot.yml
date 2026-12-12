@@ -1,9 +1,22 @@
-# Switchyard has no third-party Go dependencies -- there is no go.sum to track.
-# What does drift is the pinned action versions in the workflows, and a stale
-# action is the one supply-chain surface this repo actually has: those run with
-# a token that can write releases and push container images.
+# Two supply-chain surfaces. The pinned action versions in the workflows run
+# with a token that can write releases and push container images. And the Go
+# module dependencies -- only the SV2 crypto (btcec and golang.org/x/crypto),
+# which sit on the Noise handshake that authenticates every SV2 connection.
 version: 2
 updates:
+  # Go modules are NEVER auto-merged (see dependabot-auto-merge.yml): an update
+  # to the code that authenticates the gateway gets read by a person, however
+  # small the version bump looks.
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: deps
+    groups:
+      gomod:
+        patterns: ["*"]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

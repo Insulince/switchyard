@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -291,6 +290,11 @@ func resolveRigIdentities(incoming *config, running config) error {
 }
 
 type config struct {
+	// ConfigVersion is the format this file is written in; see
+	// currentConfigVersion. A file without it predates 1.0 and is converted
+	// on boot (configmigrate.go), with the original kept beside it.
+	ConfigVersion int `json:"configVersion"`
+
 	// DashboardPort is the TCP port the dashboard (and its /status JSON) serves on.
 	DashboardPort int `json:"dashboardPort"`
 
@@ -333,17 +337,15 @@ type config struct {
 
 	// DashboardPollSeconds is how often the dashboard refetches /status.
 	//
-	// The default of 2s is chosen against what actually changes. Rotations are
-	// the fast event and they are driven by blocks, so the thing a viewer is
-	// waiting to see happen arrives at most once every few minutes -- but when
-	// it does, it should not sit unrendered for long enough that the flash and
-	// the spark have nothing to do with what the page is showing.
+	// The default is the floor, 0.5s, chosen by running the page at different
+	// cadences against a live fleet: a rotation, a share or a rig coming back
+	// shows up as it happens rather than up to a couple of seconds late, which
+	// is what makes the flash and the spark read as the event itself. Below
+	// 0.5s the animations start to overlap themselves and it reads as jitter.
 	//
-	// Cost is negligible either way: /status is a few kilobytes off localhost
-	// and the handler takes one lock, so this could sit at 1s without anyone
-	// noticing. It is exposed because "how live is live" is a taste question,
-	// not because the default is a compromise. Below about 0.5s the animations
-	// start to overlap themselves and it reads as jitter.
+	// Cost is negligible: /status is a few kilobytes off localhost and the
+	// handler takes one lock. It is exposed because "how live is live" is a
+	// taste question, not because the default is a compromise.
 	//
 	// Named for the dashboard specifically so it is never confused with
 	// gatewayPollSeconds, which is a different thing on a different cadence:
@@ -389,22 +391,13 @@ func (c *config) dialTimeout() time.Duration {
 // A file that EXISTS but cannot be read or parsed is still fatal. That is not
 // a fresh install, it is a broken one, and quietly starting empty would
 // discard a working setup.
+//
+// A file in the pre-1.0 format is converted in memory and returned as the
+// current format, so every reader -- the editor's GET included -- sees one
+// shape. Only the boot path writes the conversion back (readConfig).
 func loadConfig(path string) (config, error) {
-	var c config
-	b, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		c.applyDefaults()
-		return c, nil
-	}
-	if err != nil {
-		return c, fmt.Errorf("reading config: %w", err)
-	}
-	c, err = decodeConfig(bytes.NewReader(b))
-	if err != nil {
-		return c, fmt.Errorf("parsing config: %w", err)
-	}
-	c.applyDefaults()
-	return c, c.validate()
+	c, _, err := readConfig(path)
+	return c, err
 }
 
 // decodeConfig is the one place that decides what a valid config document is.
@@ -437,6 +430,12 @@ func decodeConfig(r io.Reader) (config, error) {
 }
 
 func (c *config) applyDefaults() {
+	// Safe to default: the file path decides pre-1.0 from the raw document
+	// before anything is decoded (parseConfigDoc), so this only ever stamps a
+	// config being built in memory -- the editor's first-run form, a test.
+	if c.ConfigVersion == 0 {
+		c.ConfigVersion = currentConfigVersion
+	}
 	if c.MinDwellSeconds <= 0 {
 		c.MinDwellSeconds = 60
 	}
@@ -444,7 +443,7 @@ func (c *config) applyDefaults() {
 		c.MaxDwellSeconds = 900
 	}
 	if c.DashboardPollSeconds <= 0 {
-		c.DashboardPollSeconds = 2
+		c.DashboardPollSeconds = 0.5
 	}
 	if c.DashboardPollSeconds < 0.5 {
 		c.DashboardPollSeconds = 0.5
@@ -452,12 +451,17 @@ func (c *config) applyDefaults() {
 	if c.DialTimeoutSeconds <= 0 {
 		c.DialTimeoutSeconds = 10
 	}
+	// The default is the floor. A gateway's status page is the only place a
+	// pool-side reject or a misconfigured gateway shows, and every second it
+	// goes unread is a second the dashboard says "fine" about something that
+	// is not; one small page every 5s is no burden on a gateway on the same
+	// machine or LAN.
 	if c.GatewayPollSeconds <= 0 {
-		c.GatewayPollSeconds = 30
+		c.GatewayPollSeconds = 5
 	}
 	// A floor, because this is HTTP to a neighbouring service rather than a
-	// local socket, and these counters move over minutes. Polling one every
-	// second would be pure rudeness for no additional information.
+	// local socket, and its counters do not move by the second. Polling one
+	// faster would be pure rudeness for no additional information.
 	if c.GatewayPollSeconds < 5 {
 		c.GatewayPollSeconds = 5
 	}
@@ -491,6 +495,10 @@ func (c *config) configured() bool {
 }
 
 func (c *config) validate() error {
+	if c.ConfigVersion != 0 && c.ConfigVersion != currentConfigVersion {
+		return fmt.Errorf("configVersion %d is not the format this switchyard writes (%d)",
+			c.ConfigVersion, currentConfigVersion)
+	}
 	// Rigs with nowhere to send their work is not an empty config, it is a
 	// broken one -- every placement calculation divides by the pool count.
 	if len(c.Rigs) > 0 && len(c.Pools) == 0 {

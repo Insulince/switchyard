@@ -43,9 +43,9 @@ const sv2NominalHashrate float32 = 1e12
 // waits on the same credState as *upstream.session before it dials -- switchyard
 // never invents an identity, on either protocol.
 //
-// SCOPE. One miner per SV2 port (the real case: one box = one translator = one
-// connection). A second miner is refused rather than sub-partitioning the
-// channel extranonce, which is a later enhancement. Several header
+// A PORT IS A VIRTUAL RIG HERE TOO. Every miner bound to this link shares the
+// one channel, each with its own byte of the channel's extranonce (slots.go),
+// exactly as miners share an SV1 session. Several header
 // fields (prevhash byte order, and the target->difficulty conversion below) are
 // carried per the SV2 spec but can only be confirmed against a live gateway --
 // the leaf-equivalence proof covers the coinbase, not the header.
@@ -68,42 +68,25 @@ type sv2Link struct {
 	work        sv2Work      // latest upstream work (valid once haveJob)
 	haveJob     bool
 
-	// A port holds one downstream miner at a time, in one of two shapes, never
-	// both: boundSess is an SV1 rig session that is fed pre-rendered SV1 bytes;
-	// boundCanon is an SV2 rig session (sv2RigSession) that is fed canonical
-	// work (sv2Work) and renders SV2 itself. lastDiff / lastNotify are the most
-	// recent SV1 lines, replayed to prime a freshly bound SV1 session.
-	boundSess  *rigSession
-	boundCanon canonDownstream
+	// The miners bound here, each with its slot in the channel's extranonce
+	// (slots.go), in two shapes: sessions are SV1 rig sessions fed pre-rendered
+	// SV1 bytes; canons are SV2 rig sessions (sv2RigSession) fed canonical work
+	// (sv2Work), which they render themselves. lastDiff / lastNotify are the
+	// most recent SV1 lines, replayed to prime a freshly bound SV1 session.
+	sessions   map[*rigSession]int
+	canons     map[canonDownstream]int
 	lastDiff   []byte
 	lastNotify []byte
 	curDiff    uint64 // current difficulty (rounded), what an accepted share is worth
 
-	// Counters for the status view, cumulative since process start -- the SV2
-	// mirror of the fields on *upstream, read by statsAt.
-	submitted    uint64
-	accepted     uint64
-	rejected     uint64
-	acceptedWork uint64
-	lastShare    time.Time
-
-	// dwellBase / chunkSq are the fairness-band accounting, identical in meaning
-	// to *upstream's: the squared size of each closed dwell chunk.
-	dwellBase uint64
-	chunkSq   float64
-
-	// buckets is the "right now" rate ring, mirroring *upstream's. Duplicated
-	// rather than shared for now; a later refactor could lift both links'
-	// accounting into one helper.
-	buckets     [rateBuckets]uint64
-	bucketAt    int
-	bucketStart time.Time
-	boundAt     time.Time
+	// Share accounting, identical to *upstream's; see linkstats.go.
+	linkStats
 }
 
 func newSv2Link(co *coordinator, rigIdx, poolIdx int, rig rigConfig, pool poolConfig) *sv2Link {
 	_ = rig // a rig's own config does not shape an upstream link; kept for a uniform newPoolLink signature
-	l := &sv2Link{co: co, rigIdx: rigIdx, poolIdx: poolIdx, pool: pool}
+	l := &sv2Link{co: co, rigIdx: rigIdx, poolIdx: poolIdx, pool: pool,
+		sessions: map[*rigSession]int{}, canons: map[canonDownstream]int{}}
 	l.authority, l.authErr = pool.authorityPub()
 	return l
 }
@@ -169,20 +152,20 @@ func (l *sv2Link) session(ctx context.Context, user string) (healthy bool, err e
 	defer func() {
 		l.mu.Lock()
 		healthy = l.channelOpen
-		bound := l.boundSess
-		canon := l.boundCanon
-		l.up, l.boundSess, l.boundCanon = nil, nil, nil
+		bound, canons := l.sessionsLocked(), l.canonsLocked()
+		l.up = nil
 		l.channelOpen, l.haveJob = false, false
 		l.connectedAt = time.Time{}
 		l.lastDiff, l.lastNotify = nil, nil
 		l.mu.Unlock()
 		// A rig bound to a link we just lost is holding a dead route; drop it so
 		// it reconnects and rebinds to a live gateway, exactly as upstream does.
-		if bound != nil {
-			bound.close()
+		// Each one leaves the maps itself, through detach, as it unwinds.
+		for _, s := range bound {
+			s.close()
 		}
-		if canon != nil {
-			canon.stop()
+		for _, d := range canons {
+			d.stop()
 		}
 	}()
 
@@ -245,8 +228,7 @@ func (l *sv2Link) ingest(w sv2Work) {
 		l.lastDiff = diffLine
 	}
 	l.lastNotify = notify
-	sess := l.boundSess
-	canon := l.boundCanon
+	bound, canons := l.sessionsLocked(), l.canonsLocked()
 	l.mu.Unlock()
 
 	if justOpened {
@@ -259,18 +241,54 @@ func (l *sv2Link) ingest(w sv2Work) {
 		}
 	}
 	// An SV2 downstream renders the work itself, so it gets the canonical snapshot
-	// untouched; an SV1 downstream is handed the bytes already rendered for it.
-	if canon != nil {
-		canon.pushWork(w)
-	} else if sess != nil {
+	// untouched -- pushWork never sends the extranonce prefix, the one field that
+	// differs between miners, which each was given once on channel open. An SV1
+	// downstream is handed the bytes already rendered for it.
+	for _, d := range canons {
+		d.pushWork(w)
+	}
+	for _, s := range bound {
 		// Difficulty first, and only on a change, exactly as the SV1 path: a rig
 		// that receives a job before its difficulty hashes at the default of 1.
 		if diffChanged && diffLine != nil {
-			sess.push(diffLine)
+			s.push(diffLine)
 		}
-		sess.push(notify)
+		s.push(notify)
 	}
 }
+
+// sessionsLocked, canonsLocked and heldLocked mirror upstream's: snapshots to
+// act on after the lock is dropped, and the slots every bound miner holds in
+// the one channel's extranonce. Caller holds l.mu.
+func (l *sv2Link) sessionsLocked() []*rigSession {
+	out := make([]*rigSession, 0, len(l.sessions))
+	for s := range l.sessions {
+		out = append(out, s)
+	}
+	return out
+}
+
+func (l *sv2Link) canonsLocked() []canonDownstream {
+	out := make([]canonDownstream, 0, len(l.canons))
+	for d := range l.canons {
+		out = append(out, d)
+	}
+	return out
+}
+
+func (l *sv2Link) heldLocked() []int {
+	held := make([]int, 0, len(l.sessions)+len(l.canons))
+	for _, p := range l.sessions {
+		held = append(held, p)
+	}
+	for _, p := range l.canons {
+		held = append(held, p)
+	}
+	return held
+}
+
+// boundLocked is whether any miner is on this link. Caller holds l.mu.
+func (l *sv2Link) boundLocked() bool { return len(l.sessions)+len(l.canons) > 0 }
 
 // canonDownstream is a miner session a poolLink feeds in canonical (sv2Work)
 // terms, because it renders onto its own wire itself -- i.e. the SV2 rig session.
@@ -284,28 +302,33 @@ type canonDownstream interface {
 }
 
 // attachCanon binds an SV2 downstream and returns the current work for its
-// channel-open. Mutually exclusive with an SV1 bind: one miner per port.
-func (l *sv2Link) attachCanon(d canonDownstream) (sv2Work, bool) {
+// channel-open, carrying the miner's own slice of the channel's extranonce. need
+// is the device's min_extranonce_size: one that asks for all 8 bytes gets the
+// whole channel, and the port to itself (slots.go).
+func (l *sv2Link) attachCanon(d canonDownstream, need int) (canonBind, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.channelOpen {
-		return sv2Work{}, false
+		return canonBind{}, errLinkNotReady
 	}
-	if l.boundSess != nil || l.boundCanon != nil {
-		l.logf("SV2 port already has a miner; refusing a second (multi-miner on SV2 pools not yet supported)")
-		return sv2Work{}, false
+	slot, err := slotFor(xbtExtranonceSize, need, l.heldLocked())
+	if err != nil {
+		l.logf("refusing an SV2 miner: %v", err)
+		return canonBind{}, err
 	}
-	l.boundCanon = d
-	l.boundAt = time.Now()
-	l.buckets = [rateBuckets]uint64{}
-	l.bucketAt, l.bucketStart = 0, time.Time{}
-	return l.work, true
+	if !l.boundLocked() {
+		l.startVisitLocked(time.Now())
+	}
+	l.canons[d] = slot
+	b := canonBind{work: l.work, whole: slot == noPrefix}
+	b.work.ExtranoncePrefix, b.size = slotPrefix(l.work.ExtranoncePrefix, xbtExtranonceSize, slot)
+	return b, nil
 }
 
 func (l *sv2Link) detachCanon(d canonDownstream) {
 	l.mu.Lock()
-	if l.boundCanon == d {
-		l.boundCanon = nil
+	delete(l.canons, d)
+	if !l.boundLocked() {
 		l.boundAt = time.Time{}
 	}
 	l.mu.Unlock()
@@ -315,18 +338,30 @@ func (l *sv2Link) detachCanon(d canonDownstream) {
 // XBT extended channels, so the share is valid unchanged) and returns a channel
 // carrying the gateway's verdict. Accounting is done here, on the way through, so
 // an SV2-rig pool row reads the same as any other.
-func (l *sv2Link) submitCanon(jobID uint32, nonce, ntime uint64, extranonce []byte) (<-chan sv2SubmitResult, error) {
+func (l *sv2Link) submitCanon(d canonDownstream, jobID uint32, nonce, ntime uint64, extranonce []byte) (<-chan sv2SubmitResult, error) {
 	l.mu.Lock()
 	up := l.up
 	worth := l.curDiff
-	if up != nil {
+	slot, bound := l.canons[d]
+	var en []byte
+	var err error
+	if bound {
+		en, err = slotExtranonce(extranonce, xbtExtranonceSize, slot)
+	}
+	if up != nil && bound && err == nil {
 		l.submitted++
 	}
 	l.mu.Unlock()
 	if up == nil {
 		return nil, fmt.Errorf("sv2 pool %s not connected", l.pool.displayName())
 	}
-	inner, err := up.Submit(jobID, nonce, ntime, extranonce)
+	if !bound {
+		return nil, fmt.Errorf("miner is not bound to %s", l.pool.displayName())
+	}
+	if err != nil {
+		return nil, err
+	}
+	inner, err := up.Submit(jobID, nonce, ntime, en)
 	if err != nil {
 		return nil, err
 	}
@@ -336,9 +371,7 @@ func (l *sv2Link) submitCanon(jobID uint32, nonce, ntime uint64, extranonce []by
 		now := time.Now()
 		l.mu.Lock()
 		if r.OK {
-			l.accepted++
-			l.acceptedWork += worth
-			l.addRecentLocked(now, worth)
+			l.noteAcceptedLocked(now, worth)
 		} else {
 			l.rejected++
 		}
@@ -374,32 +407,37 @@ func (l *sv2Link) dropForReauth() {
 	}
 }
 
-// attach binds a single SV1 rig session to this SV2 link. The rig is handed the
-// channel's extranonce_prefix as its extranonce1 and the XBT extranonce size; the
-// leaf-equivalence proof guarantees the 8 bytes it then rolls are a valid SV2
-// extended-channel extranonce. A second miner is refused (one per SV2 port).
+// attach binds an SV1 rig session to this SV2 link. The rig is handed the
+// channel's extranonce_prefix plus its own slot byte as its extranonce1, and the
+// rest of the XBT extranonce as extranonce2; the leaf-equivalence proof
+// guarantees the bytes it rolls, with the slot byte put back, are a valid SV2
+// extended-channel extranonce.
 func (l *sv2Link) attach(sess *rigSession) (en1 string, en2 int, configure json.RawMessage, ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.channelOpen {
 		return "", 0, nil, false
 	}
-	if l.boundSess != nil || l.boundCanon != nil {
-		l.logf("SV2 port already has a miner; refusing a second (multi-miner on SV2 pools not yet supported)")
+	// An SV1 miner states no minimum: it rolls whatever it is told.
+	slot, err := slotFor(xbtExtranonceSize, 0, l.heldLocked())
+	if err != nil {
+		l.logf("refusing another miner: %v", err)
 		return "", 0, nil, false
 	}
-	l.boundSess = sess
-	// Start this visit's rate measurement from empty, like upstream.attach.
-	l.boundAt = time.Now()
-	l.buckets = [rateBuckets]uint64{}
-	l.bucketAt, l.bucketStart = 0, time.Time{}
-	return hex.EncodeToString(l.work.ExtranoncePrefix), xbtExtranonceSize, nil, true
+	// Start this visit's rate measurement from empty, like upstream.attach --
+	// on the first miner only, since a second one joins a measurement.
+	if !l.boundLocked() {
+		l.startVisitLocked(time.Now())
+	}
+	l.sessions[sess] = slot
+	prefix, size := slotPrefix(l.work.ExtranoncePrefix, xbtExtranonceSize, slot)
+	return hex.EncodeToString(prefix), size, nil, true
 }
 
 func (l *sv2Link) detach(sess *rigSession) {
 	l.mu.Lock()
-	if l.boundSess == sess {
-		l.boundSess = nil
+	delete(l.sessions, sess)
+	if !l.boundLocked() {
 		l.boundAt = time.Time{}
 	}
 	l.mu.Unlock()
@@ -444,15 +482,27 @@ func (l *sv2Link) submit(sess *rigSession, downID json.RawMessage, params json.R
 	l.mu.Lock()
 	up := l.up
 	worth := l.curDiff
-	if up != nil {
+	slot, bound := l.sessions[sess]
+	var en []byte
+	if bound {
+		// Put the slot byte back: the miner rolled 7, the gateway checks 8.
+		en, err = slotExtranonce(share.Extranonce, xbtExtranonceSize, slot)
+	}
+	if up != nil && bound && err == nil {
 		l.submitted++
 	}
 	l.mu.Unlock()
 	if up == nil {
 		return fmt.Errorf("sv2 pool %s not connected", l.pool.displayName())
 	}
+	if !bound {
+		return fmt.Errorf("miner is not bound to %s", l.pool.displayName())
+	}
+	if err != nil {
+		return err
+	}
 
-	resCh, err := up.Submit(jobID, share.Nonce, share.Ntime, share.Extranonce)
+	resCh, err := up.Submit(jobID, share.Nonce, share.Ntime, en)
 	if err != nil {
 		return err
 	}
@@ -474,9 +524,7 @@ func (l *sv2Link) awaitResult(sess *rigSession, downID json.RawMessage, resCh <-
 	now := time.Now()
 	l.mu.Lock()
 	if res.OK {
-		l.accepted++
-		l.acceptedWork += worth
-		l.addRecentLocked(now, worth)
+		l.noteAcceptedLocked(now, worth)
 	} else {
 		l.rejected++
 	}
@@ -513,84 +561,23 @@ func (l *sv2Link) connInfo() linkConn {
 func (l *sv2Link) statsAt(now time.Time) upstreamStats {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	st := upstreamStats{
-		ready:     l.channelOpen,
-		diff:      l.curDiff,
-		submitted: l.submitted,
-		accepted:  l.accepted,
-		rejected:  l.rejected,
-		work:      l.acceptedWork,
-		chunkSq:   l.chunkSq + sq(l.acceptedWork-l.dwellBase),
-		lastShare: l.lastShare,
-	}
-	st.nowThs = l.recentThsLocked(now)
+	st := upstreamStats{ready: l.channelOpen, diff: l.curDiff}
+	l.fillLocked(&st, now, l.boundLocked())
 	return st
 }
 
 // sealDwell closes the current fairness chunk and starts the next, called on
-// every rotation for every link. Identical in meaning to upstream.sealDwell.
+// every rotation for every link.
 func (l *sv2Link) sealDwell() {
 	l.mu.Lock()
-	l.chunkSq += sq(l.acceptedWork - l.dwellBase)
-	l.dwellBase = l.acceptedWork
+	l.sealLocked()
 	l.mu.Unlock()
 }
 
 func (l *sv2Link) resetStats() {
 	l.mu.Lock()
-	l.submitted, l.accepted, l.rejected = 0, 0, 0
-	l.acceptedWork, l.chunkSq, l.dwellBase = 0, 0, 0
-	l.lastShare = time.Time{}
-	l.buckets = [rateBuckets]uint64{}
-	l.bucketAt, l.bucketStart = 0, time.Time{}
+	l.resetLocked()
 	l.mu.Unlock()
-}
-
-// The rate ring below mirrors upstream's (addRecentLocked / advanceLocked /
-// recentThsLocked). Kept in step with it by intent; see the field comment.
-func (l *sv2Link) addRecentLocked(now time.Time, d uint64) {
-	l.advanceLocked(now)
-	l.buckets[l.bucketAt] += d
-}
-
-func (l *sv2Link) advanceLocked(now time.Time) {
-	if l.bucketStart.IsZero() {
-		l.bucketStart = now
-		return
-	}
-	steps := int(now.Sub(l.bucketStart) / (rateBucketSecs * time.Second))
-	if steps <= 0 {
-		return
-	}
-	if steps >= rateBuckets {
-		l.buckets = [rateBuckets]uint64{}
-		l.bucketAt = 0
-	} else {
-		for i := 0; i < steps; i++ {
-			l.bucketAt = (l.bucketAt + 1) % rateBuckets
-			l.buckets[l.bucketAt] = 0
-		}
-	}
-	l.bucketStart = l.bucketStart.Add(time.Duration(steps) * rateBucketSecs * time.Second)
-}
-
-func (l *sv2Link) recentThsLocked(now time.Time) float64 {
-	if (l.boundSess == nil && l.boundCanon == nil) || l.boundAt.IsZero() {
-		return 0
-	}
-	l.advanceLocked(now)
-	var sum uint64
-	for _, b := range l.buckets {
-		sum += b
-	}
-	span := now.Sub(l.boundAt)
-	if span > rateWindow {
-		span = rateWindow
-	}
-	if span < minRateSpan {
-		span = minRateSpan
-	}
-	return thsFromWork(sum, span)
 }
 
 // --- helpers specific to the SV1<->SV2 job id bridge and difficulty ---

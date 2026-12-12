@@ -50,6 +50,10 @@ type server struct {
 	gateWaiting string
 	gateRefused string
 
+	// conversion is what boot did to a pre-1.0 config file, shown once on the
+	// dashboard until dismissed. nil when the file was already current.
+	conversion *configConversion
+
 	srv  *http.Server
 	addr string
 
@@ -125,6 +129,12 @@ func (s *server) swap(co *coordinator, cfg config) {
 	s.mu.Lock()
 	s.co, s.cfg, s.lastErr = co, cfg, ""
 	s.gateWaiting, s.gateRefused = "", ""
+	s.mu.Unlock()
+}
+
+func (s *server) setConversion(conv *configConversion) {
+	s.mu.Lock()
+	s.conversion = conv
 	s.mu.Unlock()
 }
 
@@ -358,8 +368,19 @@ func (s *server) mux() http.Handler {
 		s.mu.RLock()
 		doc.ReloadError = s.lastErr
 		doc.GateWaiting, doc.GateRefused = s.gateWaiting, s.gateRefused
+		doc.ConfigConversion = s.conversion
 		s.mu.RUnlock()
 		writeJSON(w, http.StatusOK, doc)
+	})
+
+	// Dismiss the config-conversion notice. Server-side rather than in the
+	// browser, so it goes from every open tab at once; the log keeps the record.
+	mux.HandleFunc("/config/conversion/dismiss", func(w http.ResponseWriter, r *http.Request) {
+		if !mustPostJSON(w, r) {
+			return
+		}
+		s.setConversion(nil)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 
 	mux.HandleFunc("/shares/stream", s.serveShareStream)

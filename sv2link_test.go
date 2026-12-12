@@ -125,10 +125,11 @@ func TestSv2LinkIsNotBindableBeforeChannelOpens(t *testing.T) {
 	}
 }
 
-// Once work flows, the link becomes bindable and hands the rig the channel's
-// extranonce_prefix as its SV1 extranonce1. A second miner is refused (one per
-// SV2 port for now). Driving ingest directly stands in for the sv2Upstream, so
-// this needs no gateway.
+// Once work flows, the link becomes bindable and hands each SV1 rig the
+// channel's extranonce_prefix plus its own slot byte as extranonce1. A second
+// miner joins the port with the next byte -- a port is a virtual rig on SV2
+// too. Driving ingest directly stands in for the sv2Upstream, so this needs no
+// gateway.
 func TestSv2LinkBecomesBindableOnWork(t *testing.T) {
 	co := newCoordinator(mixedProtoConfig(t))
 	l := co.ups[0][1].(*sv2Link)
@@ -146,17 +147,18 @@ func TestSv2LinkBecomesBindableOnWork(t *testing.T) {
 	if !ok {
 		t.Fatal("attach refused after the channel opened")
 	}
-	if en1 != "b10cf00d" {
-		t.Errorf("extranonce1 = %q, want the channel prefix b10cf00d", en1)
+	if en1 != "b10cf00d00" {
+		t.Errorf("extranonce1 = %q, want the channel prefix plus slot 00", en1)
 	}
-	if en2 != xbtExtranonceSize {
-		t.Errorf("extranonce2_size = %d, want %d", en2, xbtExtranonceSize)
+	if en2 != xbtExtranonceSize-prefixBytes {
+		t.Errorf("extranonce2_size = %d, want %d", en2, xbtExtranonceSize-prefixBytes)
 	}
 	if cfg != nil {
 		t.Error("SV2 link offered a mining.configure result; it has none")
 	}
-	if _, _, _, ok := l.attach(&rigSession{co: co, rigIdx: 0}); ok {
-		t.Error("a second miner was allowed onto an SV2 port")
+	en1, _, _, ok = l.attach(&rigSession{co: co, rigIdx: 0})
+	if !ok || en1 != "b10cf00d01" {
+		t.Errorf("second miner: ok=%v extranonce1=%q, want b10cf00d01", ok, en1)
 	}
 }
 
@@ -350,26 +352,26 @@ func TestSv2LinkRunReturnsOnCancel(t *testing.T) {
 }
 
 // An SV2 downstream binds in canonical terms: attachCanon returns the current
-// work for its channel-open, later work updates are pushed to it as sv2Work
-// (which it renders itself), and the bind is mutually exclusive with an SV1 one
-// -- one miner per port. This is the surface sv2RigSession consumes (step 5b).
+// work for its channel-open, and later work updates are pushed to it as sv2Work
+// (which it renders itself). A device that asks for all 8 extranonce bytes holds
+// the whole channel, so nothing else -- SV1 or SV2 -- can join its port.
 func TestSv2LinkCanonBindingDeliversWork(t *testing.T) {
 	co := newCoordinator(mixedProtoConfig(t))
 	l := co.ups[0][1].(*sv2Link)
 	l.ingest(readyWork()) // channel opens
 
 	sink := &fakeCanonSink{}
-	w, ok := l.attachCanon(sink)
-	if !ok {
-		t.Fatal("attachCanon refused after the channel opened")
+	b, err := l.attachCanon(sink, 8)
+	if err != nil {
+		t.Fatalf("attachCanon refused after the channel opened: %v", err)
 	}
-	if w.JobID != 0x2a {
-		t.Errorf("attachCanon returned job %#x, want the current 0x2a", w.JobID)
+	if b.work.JobID != 0x2a {
+		t.Errorf("attachCanon returned job %#x, want the current 0x2a", b.work.JobID)
 	}
 
-	// An SV1 bind is now refused: the port already has an SV2 miner.
+	// An SV1 bind is now refused: the port is held whole by an SV2 miner.
 	if _, _, _, ok := l.attach(&rigSession{co: co, rigIdx: 0}); ok {
-		t.Error("an SV1 miner was allowed onto a port already held by an SV2 miner")
+		t.Error("an SV1 miner was allowed onto a port held whole by an SV2 miner")
 	}
 
 	// A later work update reaches the SV2 sink as canonical work.
@@ -399,23 +401,25 @@ func TestSv2LinkSubmitCanonNeedsConnection(t *testing.T) {
 	co := newCoordinator(mixedProtoConfig(t))
 	l := co.ups[0][1].(*sv2Link)
 	l.ingest(readyWork()) // channel "open" for work, but l.up is nil (no real session)
-	if _, err := l.submitCanon(0x2a, 1, 0, []byte{1, 2, 3, 4, 5, 6, 7, 8}); err == nil {
+	if _, err := l.submitCanon(&fakeCanonSink{}, 0x2a, 1, 0, []byte{1, 2, 3, 4, 5, 6, 7, 8}); err == nil {
 		t.Error("submitCanon did not refuse with no upstream session")
 	}
 }
 
-// A sanity check that the rendered extranonce1 is exactly the channel prefix in
-// hex, the identity the SV1<->SV2 leaf equivalence depends on.
+// An SV1 miner's extranonce1 is the channel prefix plus its own slot byte, with
+// the rest of the XBT extranonce to roll. The bytes reaching the coinbase are the
+// channel prefix followed by 8 the gateway checks -- the identity the SV1<->SV2
+// leaf equivalence depends on -- whichever side of the split the slot byte sits.
 func TestSv2LinkExtranonceMatchesPrefix(t *testing.T) {
 	co := newCoordinator(mixedProtoConfig(t))
 	l := co.ups[0][1].(*sv2Link)
 	w := readyWork()
 	l.ingest(w)
-	en1, _, _, ok := l.attach(&rigSession{co: co, rigIdx: 0})
+	en1, en2, _, ok := l.attach(&rigSession{co: co, rigIdx: 0})
 	if !ok {
 		t.Fatal("attach refused")
 	}
-	if en1 != hex.EncodeToString(w.ExtranoncePrefix) {
-		t.Errorf("extranonce1 = %q, want %x", en1, w.ExtranoncePrefix)
+	if want := hex.EncodeToString(w.ExtranoncePrefix) + "00"; en1 != want || en2 != 7 {
+		t.Errorf("extranonce1 = %q / extranonce2_size %d, want %q / 7", en1, en2, want)
 	}
 }

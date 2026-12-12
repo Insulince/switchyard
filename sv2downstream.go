@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -11,7 +12,9 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 
 	"github.com/Insulince/switchyard/sv2/common"
+	"github.com/Insulince/switchyard/sv2/framing"
 	"github.com/Insulince/switchyard/sv2/mining"
+	"github.com/Insulince/switchyard/sv2/noise"
 )
 
 // sv2DownstreamCertValidity bounds the authority-signed certificate switchyard
@@ -190,11 +193,16 @@ func (s *sv2RigSession) run(parent context.Context) {
 	if !ok {
 		return
 	}
-	work, ok := link.attachCanon(s)
-	if !ok {
-		s.logf("sv2 link went away during bind; dropping")
+	bind, err := link.attachCanon(s, int(oc.MinExtranonceSize))
+	if err != nil {
+		if errors.Is(err, errLinkNotReady) {
+			s.logf("sv2 link went away during bind; dropping")
+		} else {
+			s.logf("sv2 miner refused by %s: %v", link.displayName(), err)
+		}
 		return
 	}
+	work := bind.work
 	s.link = link
 	s.channelID = work.ChannelID
 	// Registered with the coordinator exactly like an SV1 session, so a rotation
@@ -207,11 +215,14 @@ func (s *sv2RigSession) run(parent context.Context) {
 	}()
 
 	// --- OpenExtendedMiningChannel.Success, mirroring the upstream channel ---
+	// The prefix and size are this miner's own slice of the channel (slots.go):
+	// the gateway's prefix plus a byte, with one byte less to roll, so miners
+	// sharing the port can never duplicate work.
 	ocs, err := mining.OpenExtendedMiningChannelSuccess{
 		RequestID:        oc.RequestID,
 		ChannelID:        work.ChannelID,
 		Target:           work.Target,
-		ExtranonceSize:   uint16(xbtExtranonceSize),
+		ExtranonceSize:   uint16(bind.size),
 		ExtranoncePrefix: work.ExtranoncePrefix,
 		GroupChannelID:   0,
 	}.ToFrame()
@@ -222,7 +233,14 @@ func (s *sv2RigSession) run(parent context.Context) {
 		return
 	}
 	s.pushWork(work)
-	s.logf("sv2 miner bound to %s", link.displayName())
+	if bind.whole {
+		// Worth saying every time: it is the reason a second box pointed at
+		// this port is turned away, and the fix is on the device, not here.
+		s.logf("sv2 miner bound to %s holding the whole %d-byte extranonce (it asked to roll at least %d), so this port takes no other miner",
+			link.displayName(), bind.size, oc.MinExtranonceSize)
+	} else {
+		s.logf("sv2 miner bound to %s", link.displayName())
+	}
 
 	// --- Read loop: miner submits -> relay upstream -> ack back by sequence ---
 	for {
@@ -237,7 +255,7 @@ func (s *sv2RigSession) run(parent context.Context) {
 				s.logf("sv2 submit parse: %v", err)
 				return
 			}
-			resCh, err := link.submitCanon(sub.JobID, sub.Nonce, sub.Ntime, sub.Extranonce)
+			resCh, err := link.submitCanon(s, sub.JobID, sub.Nonce, sub.Ntime, sub.Extranonce)
 			if err != nil {
 				_ = sendSubmitError(s.ds, s.channelID, sub.SequenceNumber, err.Error())
 				continue
@@ -296,4 +314,63 @@ func (s *sv2RigSession) waitForLink(ctx context.Context) (poolLink, bool) {
 		case <-t.C:
 		}
 	}
+}
+
+// dsConn is one SV2 miner connection and its write serialisation: the bound
+// link pushes work from its own goroutine while the session's read loop answers
+// submits, and a Noise transport must never interleave two frames.
+type dsConn struct {
+	conn net.Conn
+	tr   *noise.Transport
+	mu   sync.Mutex
+}
+
+func (d *dsConn) write(f framing.Frame) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.tr.WriteFrame(d.conn, f)
+}
+
+// pushWork sends the current XBT work to the miner: a future job, the prev-hash that
+// activates it, and the target. Mirrors how the gateway feeds us.
+func pushWork(ds *dsConn, w sv2Work) error {
+	jobFrame, err := mining.NewExtendedMiningJob{
+		ChannelID: w.ChannelID, JobID: w.JobID, NtimeStart: nil, Root: w.Commitment,
+	}.ToFrame()
+	if err != nil {
+		return err
+	}
+	if err := ds.write(jobFrame); err != nil {
+		return err
+	}
+	prevFrame, err := mining.SetNewPrevHash{
+		ChannelID: w.ChannelID, JobID: w.JobID, PrevHash: w.PrevHash, NtimeStart: w.Ntime, Nbits: w.Nbits,
+	}.ToFrame()
+	if err != nil {
+		return err
+	}
+	if err := ds.write(prevFrame); err != nil {
+		return err
+	}
+	tFrame, err := mining.SetTarget{ChannelID: w.ChannelID, MaximumTarget: w.Target}.ToFrame()
+	if err != nil {
+		return err
+	}
+	return ds.write(tFrame)
+}
+
+func sendSubmitSuccess(ds *dsConn, channelID, lastSeq uint32) error {
+	f, err := mining.SubmitSharesSuccess{ChannelID: channelID, LastSequenceNumber: lastSeq, NewSubmitsAcceptedCount: 1}.ToFrame()
+	if err != nil {
+		return err
+	}
+	return ds.write(f)
+}
+
+func sendSubmitError(ds *dsConn, channelID, seq uint32, code string) error {
+	f, err := mining.SubmitSharesError{ChannelID: channelID, SequenceNumber: seq, ErrorCode: code}.ToFrame()
+	if err != nil {
+		return err
+	}
+	return ds.write(f)
 }

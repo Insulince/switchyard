@@ -1,9 +1,10 @@
 {
+  "configVersion": 1,
   "dashboardPort": 7160,
   "minDwellSeconds": 60,
   "maxDwellSeconds": 900,
-  "dashboardPollSeconds": 2,
-  "gatewayPollSeconds": 30,
+  "dashboardPollSeconds": 0.5,
+  "gatewayPollSeconds": 5,
   "dialTimeoutSeconds": 10,
 
   "pools": [
